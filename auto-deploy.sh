@@ -72,13 +72,13 @@ else
   TUIC_PORT=8443   # UDP 8443，与 VMess TCP 8443 互不冲突
 fi
 
-# 问题 2: 域名（留空则自动签 IP 证书）
-ask "2) 请输入绑定域名(Cloudflare 灰云)，无域名直接回车(自动签IP证书)" "" DOMAIN
-NAT_ENTRY_IP=""
-if [[ "${IS_NAT}" -eq 1 && -z "${DOMAIN}" ]]; then
-  DETECTED_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
-  ask "   NAT 入口 IP (若入口IP与出口IP不同请修改，相同直接回车)" "${DETECTED_IP}" NAT_ENTRY_IP
-fi
+# 问题 2: 确认当前机器入站 IP（兼容随机出口 IP / NAT 入口 IP 不同的机器）
+DETECTED_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+ask "2) 当前机器入站 IP (若与出口IP不同请手动输入，相同直接回车)" "${DETECTED_IP}" SERVER_IP
+[[ -n "${SERVER_IP}" ]] || err "未获取到入站 IP，请手动输入"
+
+# 问题 3: 域名（留空则自动签 IP 证书）
+ask "3) 请输入绑定域名(Cloudflare 灰云)，无域名直接回车(自动签IP证书)" "" DOMAIN
 
 # 若填写了域名，可选输入 Cloudflare API Token (明文显示，方便确认粘贴成功)
 CF_TOKEN="${CF_TOKEN:-}"
@@ -90,13 +90,13 @@ if [[ -n "${DOMAIN}" ]]; then
   fi
 fi
 
-# 问题 3: 是否对接固定 IP 落地
+# 问题 4: 是否对接固定 IP 落地
 HAS_LUODI=0
 SOCKS_ADDR="" SOCKS_PORT="" SOCKS_USER="" SOCKS_PASS=""
 HTTP_ADDR=""  HTTP_PORT=""  HTTP_USER=""  HTTP_PASS=""
 FALLBACK_TAG="direct"
 
-if ask_yn "3) 是否需要对接固定 IP 落地出站 (SOCKS5 / HTTP)?" "n"; then
+if ask_yn "4) 是否需要对接固定 IP 落地出站 (SOCKS5 / HTTP)?" "n"; then
   if ask_yn "   添加 SOCKS5 落地?" "y"; then
     ask "   SOCKS5 地址" "" SOCKS_ADDR
     ask "   SOCKS5 端口" "1080" SOCKS_PORT
@@ -131,6 +131,7 @@ CLIENT_EMAIL="user1"
 
 echo ""
 echo "------------------- 自动端口分配预览 -------------------"
+echo "  当前入站 IP           : ${SERVER_IP}"
 echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT}"
 echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
 echo "  VLESS-Reality (TCP)   : ${VLESS_PORT}"
@@ -168,7 +169,6 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   done
 fi
 
-SERVER_IP="${NAT_ENTRY_IP:-$(curl -s4 --max-time 6 https://api.ipify.org || curl -s4 --max-time 6 https://ifconfig.me)}"
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
 
 # ========================= 1.5 Cloudflare 自动添加/更新灰云 DNS =========================
