@@ -137,7 +137,7 @@ HY2_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 1
 TUIC_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
 REALITY_DEST="www.apple.com:443"
 REALITY_SNI="www.apple.com"
-CLIENT_EMAIL="user1"
+CLIENT_EMAIL="admin"
 
 echo ""
 echo "------------------- 自动端口分配预览 -------------------"
@@ -386,53 +386,82 @@ cleanup_existing_inbound "tuic"     "${TUIC_PORT}"
 
 SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}'
 ALL_INBOUND_TAGS='[]'
+ALL_INBOUND_IDS='[]'
 
 add_inbound() {
   local name="$1" payload="$2" fallback_tag="$3"
-  local res tag
+  local res tag id
   res="$(panel_api POST "/panel/api/inbounds/add" -H "Content-Type: application/json" -d "${payload}")"
   if echo "${res}" | jq -e '.success == true' >/dev/null 2>&1; then
     tag="$(echo "${res}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
+    id="$(echo "${res}" | jq -r '.obj.id // empty' 2>/dev/null || true)"
     [[ -z "${tag}" ]] && tag="${fallback_tag}"
     ALL_INBOUND_TAGS="$(echo "${ALL_INBOUND_TAGS}" | jq --arg t "${tag}" '. + [$t]')"
-    log "  ✓ 已创建入站: ${name} (Tag: ${tag})"
+    [[ "${id}" =~ ^[0-9]+$ ]] && ALL_INBOUND_IDS="$(echo "${ALL_INBOUND_IDS}" | jq --argjson id "${id}" '. + [$id]')"
+    log "  ✓ 已创建入站: ${name} (ID: ${id:-?}, Tag: ${tag})"
   else
     warn "  ✗ 创建 ${name} 返回异常: ${res}"
   fi
 }
 
 # 5.1 VLESS + Vision + REALITY (TCP)
-VLESS_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg email "${CLIENT_EMAIL}" --arg subId "${SUB_ID}" \
-  '{clients:[{id:$uuid,flow:"xtls-rprx-vision",email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}],decryption:"none",fallbacks:[]}')"
+VLESS_SETTINGS='{"clients":[],"decryption":"none","fallbacks":[]}'
 VLESS_STREAM="$(jq -nc --arg dest "${REALITY_DEST}" --arg sni "${REALITY_SNI}" --arg priv "${PRIVATE_KEY}" --arg pub "${PUBLIC_KEY}" --arg sid "${SHORT_ID}" \
   '{network:"tcp",security:"reality",externalProxy:[],realitySettings:{show:false,xver:0,dest:$dest,target:$dest,serverNames:[$sni],privateKey:$priv,minClientVer:"",maxClientVer:"",maxTimediff:0,shortIds:[$sid],settings:{publicKey:$pub,fingerprint:"chrome",serverName:"",spiderX:"/"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
 add_inbound "VLESS-Reality" "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"VLESS-Reality",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VLESS_PORT}"
 
 # 5.2 VMess + WS + TLS (TCP)
-VMESS_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg email "${CLIENT_EMAIL}-vmess" --arg subId "${SUB_ID}" \
-  '{clients:[{id:$uuid,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+VMESS_SETTINGS='{"clients":[]}'
 VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"ws",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["http/1.1"],settings:{allowInsecure:($insec==1),fingerprint:"chrome"}},wsSettings:{acceptProxyProtocol:false,path:$path,host:$host,headers:{}}}')"
 add_inbound "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
 
 # 5.3 Hysteria2 (UDP, 3X-UI v3 / Xray 26.x 原生协议，显式指定 version:2)
-HY2_SETTINGS="$(jq -nc --arg pw "${HY2_PASS}" --arg email "${CLIENT_EMAIL}-hy2" --arg subId "${SUB_ID}" \
-  '{version:2,clients:[{auth:$pw,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+HY2_SETTINGS='{"version":2,"clients":[]}'
 HY2_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"hysteria",security:"tls",externalProxy:[],hysteriaSettings:{version:2},tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
 add_inbound "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"Hysteria2",enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
 
 # 5.4 TUIC v5 (UDP, 3X-UI v3 内置原生 QUIC 引擎: settings 需携带 certificate / private_key / sni)
-TUIC_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg pw "${TUIC_PASS}" --arg email "${CLIENT_EMAIL}-tuic" --arg subId "${SUB_ID}" \
-  --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg host "${SHARE_HOST}" \
-  '{certificate:$cert,private_key:$key,congestion_control:"bbr",alpn:["h3"],udp_relay_mode:"native",zero_rtt_handshake:true,sni:$host,clients:[{id:$uuid,uuid:$uuid,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+TUIC_SETTINGS="$(jq -nc --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg host "${SHARE_HOST}" \
+  '{certificate:$cert,private_key:$key,congestion_control:"bbr",alpn:["h3"],udp_relay_mode:"native",zero_rtt_handshake:true,sni:$host,clients:[]}')"
 TUIC_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"tuic",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
 add_inbound "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"TUIC-v5",enable:true,expiryTime:0,listen:"",port:$port,protocol:"tuic",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TUIC_PORT}"
+
+# 5.5 创建唯一默认客户端 admin（无期限、无流量上限，同时关联全部 4 个入站）
+panel_api POST "/panel/api/clients/del/${CLIENT_EMAIL}" >/dev/null 2>&1 || true
+CLIENT_PAYLOAD="$(jq -nc \
+  --arg email "${CLIENT_EMAIL}" --arg uuid "${CLIENT_UUID}" \
+  --arg hy2pw "${HY2_PASS}" --arg tuicpw "${TUIC_PASS}" --arg subId "${SUB_ID}" \
+  --argjson ids "${ALL_INBOUND_IDS}" \
+  '{
+    client: {
+      email: $email,
+      id: $uuid,
+      password: $tuicpw,
+      auth: $hy2pw,
+      flow: "xtls-rprx-vision",
+      subId: $subId,
+      enable: true,
+      limitIp: 0,
+      totalGB: 0,
+      expiryTime: 0,
+      tgId: "",
+      reset: 0
+    },
+    inboundIds: $ids
+  }')"
+CLIENT_RES="$(panel_api POST "/panel/api/clients/add" -H "Content-Type: application/json" -d "${CLIENT_PAYLOAD}")"
+if echo "${CLIENT_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+  log "  ✓ 已创建唯一默认客户端: ${CLIENT_EMAIL} (无期限/无流量上限，已关联全部 4 个入站)"
+else
+  warn "  ✗ 创建默认客户端 ${CLIENT_EMAIL} 返回异常: ${CLIENT_RES}"
+fi
 
 # ========================= 6. 配置后台 HTTPS + 订阅页 + 路由/落地 =========================
 log "6/7 配置后台 HTTPS、2096 订阅页、客户端分流规则与服务端防断网路由..."
