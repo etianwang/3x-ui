@@ -80,6 +80,16 @@ if [[ "${IS_NAT}" -eq 1 && -z "${DOMAIN}" ]]; then
   ask "   NAT 入口 IP (若入口IP与出口IP不同请修改，相同直接回车)" "${DETECTED_IP}" NAT_ENTRY_IP
 fi
 
+# 若填写了域名，可选输入 Cloudflare API Token (明文显示，方便确认粘贴成功)
+CF_TOKEN="${CF_TOKEN:-}"
+if [[ -n "${DOMAIN}" ]]; then
+  if [[ -n "${CF_TOKEN}" ]]; then
+    log "已通过环境变量检测到 CF_TOKEN，将自动配置 Cloudflare 灰云解析与正规 SSL 证书"
+  else
+    ask "   Cloudflare API Token (明文显示，自动加灰云解析+签证书；留空跳过)" "" CF_TOKEN
+  fi
+fi
+
 # 问题 3: 是否对接固定 IP 落地
 HAS_LUODI=0
 SOCKS_ADDR="" SOCKS_PORT="" SOCKS_USER="" SOCKS_PASS=""
@@ -161,6 +171,44 @@ fi
 SERVER_IP="${NAT_ENTRY_IP:-$(curl -s4 --max-time 6 https://api.ipify.org || curl -s4 --max-time 6 https://ifconfig.me)}"
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
 
+# ========================= 1.5 Cloudflare 自动添加/更新灰云 DNS =========================
+if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
+  log "正在通过 Cloudflare API 自动配置灰云 A 记录: ${DOMAIN} -> ${SERVER_IP} ..."
+  CF_ZONE_ID=""
+  TRY_ZONE="${DOMAIN}"
+  while [[ "${TRY_ZONE}" == *.* ]]; do
+    ZRES="$(curl -s --max-time 10 -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+      "https://api.cloudflare.com/client/v4/zones?name=${TRY_ZONE}")"
+    CF_ZONE_ID="$(echo "${ZRES}" | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+    [[ -n "${CF_ZONE_ID}" ]] && break
+    TRY_ZONE="${TRY_ZONE#*.}"
+  done
+
+  if [[ -n "${CF_ZONE_ID}" ]]; then
+    REC_RES="$(curl -s --max-time 10 -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+      "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?type=A&name=${DOMAIN}")"
+    REC_ID="$(echo "${REC_RES}" | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+    DNS_BODY="$(jq -nc --arg name "${DOMAIN}" --arg ip "${SERVER_IP}" '{type:"A",name:$name,content:$ip,ttl:1,proxied:false}')"
+
+    if [[ -n "${REC_ID}" ]]; then
+      UP_RES="$(curl -s --max-time 10 -X PUT -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+        -d "${DNS_BODY}" "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${REC_ID}")"
+    else
+      UP_RES="$(curl -s --max-time 10 -X POST -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+        -d "${DNS_BODY}" "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records")"
+    fi
+
+    if echo "${UP_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+      log "Cloudflare 灰云解析成功: ${DOMAIN} -> ${SERVER_IP}"
+      sleep 3
+    else
+      warn "Cloudflare 解析写入失败，请检查 Token 权限: $(echo "${UP_RES}" | jq -c '.errors // .')"
+    fi
+  else
+    warn "未在 Cloudflare 找到 ${DOMAIN} 对应的根域名 Zone，请检查 Token 权限或域名拼写"
+  fi
+fi
+
 # ========================= 2. 自动申请域名 / IP 证书 =========================
 log "2/7 自动申请 SSL 证书 (${SHARE_HOST})..."
 CERT_DIR="/root/cert/${SHARE_HOST}"
@@ -169,19 +217,32 @@ KEY_FILE="${CERT_DIR}/privkey.pem"
 mkdir -p "${CERT_DIR}"
 
 CERT_TRUSTED=0
-if [[ "${IS_NAT}" -eq 0 ]]; then
-  if [[ ! -f /root/.acme.sh/acme.sh ]]; then
-    curl -s https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
-  fi
-  /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+if [[ ! -f /root/.acme.sh/acme.sh ]]; then
+  curl -s https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
+fi
+/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 
+# 优先: 有域名 + CF_TOKEN 时走 Cloudflare DNS-01 验证 (不依赖 80 端口，NAT 机也能拿正规证书!)
+if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
+  export CF_Token="${CF_TOKEN}"
+  if /root/.acme.sh/acme.sh --issue --dns dns_cf -d "${DOMAIN}" --force >/dev/null 2>&1; then
+    /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
+      --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
+      --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
+    CERT_TRUSTED=1
+    log "域名 Let's Encrypt 证书申请成功 (Cloudflare DNS-01): ${CERT_FILE}"
+  fi
+fi
+
+# 其次: 独立 IP 机走 80 端口 standalone 验证
+if [[ "${CERT_TRUSTED}" -eq 0 && "${IS_NAT}" -eq 0 ]]; then
   if [[ -n "${DOMAIN}" ]]; then
     if /root/.acme.sh/acme.sh --issue -d "${DOMAIN}" --standalone --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
         --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
       CERT_TRUSTED=1
-      log "域名 Let's Encrypt 证书申请成功: ${CERT_FILE}"
+      log "域名 Let's Encrypt 证书申请成功 (HTTP-80): ${CERT_FILE}"
     fi
   else
     if /root/.acme.sh/acme.sh --issue -d "${SERVER_IP}" --standalone --certificate-profile shortlived --force >/dev/null 2>&1; then
