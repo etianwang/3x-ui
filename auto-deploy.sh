@@ -238,9 +238,8 @@ if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
   if /root/.acme.sh/acme.sh --issue --dns dns_cf -d "${DOMAIN}" --force >/dev/null 2>&1; then
     /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
       --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-      --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
-    CERT_TRUSTED=1
-    log "域名 Let's Encrypt 证书申请成功 (Cloudflare DNS-01): ${CERT_FILE}"
+      --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+    [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "域名 Let's Encrypt 证书申请成功 (Cloudflare DNS-01): ${CERT_FILE}"
   fi
 fi
 
@@ -250,17 +249,15 @@ if [[ "${CERT_TRUSTED}" -eq 0 && "${IS_NAT}" -eq 0 ]]; then
     if /root/.acme.sh/acme.sh --issue -d "${DOMAIN}" --standalone --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
-      CERT_TRUSTED=1
-      log "域名 Let's Encrypt 证书申请成功 (HTTP-80): ${CERT_FILE}"
+        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+      [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "域名 Let's Encrypt 证书申请成功 (HTTP-80): ${CERT_FILE}"
     fi
   else
     if /root/.acme.sh/acme.sh --issue -d "${SERVER_IP}" --standalone --certificate-profile shortlived --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${SERVER_IP}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
-      CERT_TRUSTED=1
-      log "公网 IP 免费 CA 证书申请成功: ${CERT_FILE}"
+        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+      [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "公网 IP 免费 CA 证书申请成功: ${CERT_FILE}"
     fi
   fi
 fi
