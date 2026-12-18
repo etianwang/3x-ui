@@ -12,8 +12,9 @@ set -euo pipefail
 #   - 自动配置后台 HTTPS + 2096 订阅页 + 完整客户端分流规则 + 服务端防断网路由
 # ==============================================================================
 
-# 使用你 fork 的 3x-ui 仓库 install.sh 地址
+# 使用你 fork 的 3x-ui 仓库 install.sh 地址 & 默认根域名
 INSTALL_SCRIPT_URL="${INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/install.sh}"
+BASE_DOMAIN="${BASE_DOMAIN:-cco.ccwu.cc}"
 
 # ------------------------- 辅助函数 -------------------------
 log()  { echo -e "\033[1;32m[INFO]\033[0m $*"; }
@@ -77,8 +78,17 @@ DETECTED_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -
 ask "2) 当前机器入站 IP (若与出口IP不同请手动输入，相同直接回车)" "${DETECTED_IP}" SERVER_IP
 [[ -n "${SERVER_IP}" ]] || err "未获取到入站 IP，请手动输入"
 
-# 问题 3: 域名（留空则自动签 IP 证书）
-ask "3) 请输入绑定域名(Cloudflare 灰云)，无域名直接回车(自动签IP证书)" "" DOMAIN
+# 问题 3: 域名（只需输子域名前缀，如 lax -> lax.cco.ccwu.cc；留空则自动签 IP 证书）
+ask "3) 请输入子域名前缀(如 lax -> lax.${BASE_DOMAIN}，也支持完整域名；留空走IP)" "" DOMAIN_INPUT
+DOMAIN=""
+if [[ -n "${DOMAIN_INPUT}" ]]; then
+  if [[ "${DOMAIN_INPUT}" == *.* ]]; then
+    DOMAIN="${DOMAIN_INPUT}"
+  else
+    DOMAIN="${DOMAIN_INPUT}.${BASE_DOMAIN}"
+  fi
+  log "已自动拼接完整域名: ${DOMAIN}"
+fi
 
 # 若填写了域名，可选输入 Cloudflare API Token (明文显示，方便确认粘贴成功)
 CF_TOKEN="${CF_TOKEN:-}"
