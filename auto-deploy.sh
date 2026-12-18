@@ -279,15 +279,22 @@ INSECURE_FLAG=1
 # ========================= 3. 安装与初始化 3X-UI =========================
 log "3/7 安装 3X-UI..."
 if ! command -v x-ui >/dev/null 2>&1; then
-  yes n | head -n 10 | bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
+  XUI_NONINTERACTIVE=1 bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
 fi
 command -v x-ui >/dev/null 2>&1 || err "3X-UI 安装失败"
 
-/usr/local/x-ui/x-ui setting \
+# 先停止服务再写配置并签发 CLI Admin API Token（避免 SQLite 锁竞争，适配 3X-UI v3.12+）
+systemctl stop x-ui >/dev/null 2>&1 || true
+SETTING_OUT="$(/usr/local/x-ui/x-ui setting \
   -username "${PANEL_USER}" -password "${PANEL_PASS}" \
-  -port "${PANEL_PORT}" -webBasePath "${PANEL_PATH}" >/dev/null 2>&1 || true
+  -port "${PANEL_PORT}" -webBasePath "${PANEL_PATH}" \
+  -resetTwoFactor -getApiToken -tokenName "auto-deploy" -tokenScope "admin" 2>&1 || true)"
+API_TOKEN="$(echo "${SETTING_OUT}" | awk -F': ' '/^apiToken:/{print $2}' | tail -n 1 | tr -d ' \r\n')"
+if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
+  API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
+fi
 systemctl restart x-ui
-sleep 3
+sleep 2
 
 # ========================= 4. 生成 Reality 密钥与 UUID =========================
 log "4/7 生成 Reality 密钥对与用户凭据..."
@@ -307,17 +314,75 @@ COOKIE_JAR="$(mktemp)"
 trap 'rm -f "${COOKIE_JAR}"' EXIT
 
 BASE_URL=""
+AUTH_MODE=""
+CSRF_TOKEN=""
 LOGIN_RES=""
-for TRY_SCHEME in http https; do
-  TRY_URL="${TRY_SCHEME}://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}"
-  RES="$(curl -sk --max-time 8 -c "${COOKIE_JAR}" -X POST "${TRY_URL}/login" -d "username=${PANEL_USER}&password=${PANEL_PASS}" 2>/dev/null || true)"
-  if echo "${RES}" | jq -e '.success == true' >/dev/null 2>&1; then
-    BASE_URL="${TRY_URL}"
-    LOGIN_RES="${RES}"
-    break
-  fi
+
+# 兼容 3X-UI v3.12+ (Bearer API Token 优先 + CSRF Token Session 登录兜底)，最多重试等待 15 秒
+for _attempt in {1..15}; do
+  for TRY_SCHEME in http https; do
+    TRY_URL="${TRY_SCHEME}://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}"
+
+    # 方式 A: Bearer API Token 直连（免 CSRF、免登录限流）
+    if [[ -n "${API_TOKEN}" ]]; then
+      PROBE_RES="$(curl -sk --max-time 5 -H "Authorization: Bearer ${API_TOKEN}" "${TRY_URL}/panel/api/inbounds/list" 2>/dev/null || true)"
+      if echo "${PROBE_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+        BASE_URL="${TRY_URL}"
+        AUTH_MODE="token"
+        break 2
+      fi
+    fi
+
+    # 方式 B: 先取 /csrf-token 再带 X-CSRF-Token POST /login（兼容启用 CSRF 的 Session 模式及旧版）
+    CSRF_RES="$(curl -sk --max-time 5 -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" "${TRY_URL}/csrf-token" 2>/dev/null || true)"
+    TRY_CSRF="$(echo "${CSRF_RES}" | jq -r '.obj // empty' 2>/dev/null || true)"
+    if [[ -n "${TRY_CSRF}" ]]; then
+      RES="$(curl -sk --max-time 8 -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" -H "X-CSRF-Token: ${TRY_CSRF}" \
+        -X POST "${TRY_URL}/login" --data-urlencode "username=${PANEL_USER}" --data-urlencode "password=${PANEL_PASS}" 2>/dev/null || true)"
+    else
+      RES="$(curl -sk --max-time 8 -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
+        -X POST "${TRY_URL}/login" --data-urlencode "username=${PANEL_USER}" --data-urlencode "password=${PANEL_PASS}" 2>/dev/null || true)"
+    fi
+    [[ -n "${RES}" ]] && LOGIN_RES="${RES}"
+    if echo "${RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+      BASE_URL="${TRY_URL}"
+      AUTH_MODE="session"
+      # 登录后 Session 刷新会轮换 CSRF Token，重新获取最新 Token 供后续写接口使用
+      CSRF_RES2="$(curl -sk --max-time 5 -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" "${BASE_URL}/csrf-token" 2>/dev/null || true)"
+      CSRF_TOKEN="$(echo "${CSRF_RES2}" | jq -r '.obj // empty' 2>/dev/null || echo "${TRY_CSRF}")"
+      break 2
+    fi
+  done
+  sleep 1
 done
-[[ -n "${BASE_URL}" ]] || err "面板 API 登录失败 (已尝试 http/https): ${LOGIN_RES}"
+[[ -n "${BASE_URL}" ]] || err "面板 API 鉴权失败 (已尝试 http/https 与 API Token/CSRF): ${LOGIN_RES}"
+
+panel_api() {
+  local method="$1" path="$2"
+  shift 2
+  if [[ "${AUTH_MODE}" == "token" ]]; then
+    curl -sk --max-time 15 -X "${method}" -H "Authorization: Bearer ${API_TOKEN}" "$@" "${BASE_URL}${path}"
+  elif [[ -n "${CSRF_TOKEN}" ]]; then
+    curl -sk --max-time 15 -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -X "${method}" -H "X-CSRF-Token: ${CSRF_TOKEN}" "$@" "${BASE_URL}${path}"
+  else
+    curl -sk --max-time 15 -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -X "${method}" "$@" "${BASE_URL}${path}"
+  fi
+}
+
+# 幂等保护: 若重跑脚本时目标端口已存在同协议旧入站，先自动清理避免端口冲突
+EXISTING_INBOUNDS="$(panel_api GET "/panel/api/inbounds/list" 2>/dev/null || true)"
+cleanup_existing_inbound() {
+  local proto="$1" port="$2" old_ids id
+  old_ids="$(echo "${EXISTING_INBOUNDS}" | jq -r --arg pr "${proto}" --argjson po "${port}" \
+    '.obj[]? | select(.protocol == $pr and .port == $po) | .id' 2>/dev/null || true)"
+  for id in ${old_ids}; do
+    panel_api POST "/panel/api/inbounds/del/${id}" >/dev/null 2>&1 || true
+  done
+}
+cleanup_existing_inbound "vless"    "${VLESS_PORT}"
+cleanup_existing_inbound "vmess"    "${VMESS_PORT}"
+cleanup_existing_inbound "hysteria" "${HY2_PORT}"
+cleanup_existing_inbound "tuic"     "${TUIC_PORT}"
 
 SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}'
 ALL_INBOUND_TAGS='[]'
@@ -325,8 +390,7 @@ ALL_INBOUND_TAGS='[]'
 add_inbound() {
   local name="$1" payload="$2" fallback_tag="$3"
   local res tag
-  res="$(curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/api/inbounds/add" \
-    -H "Content-Type: application/json" -d "${payload}")"
+  res="$(panel_api POST "/panel/api/inbounds/add" -H "Content-Type: application/json" -d "${payload}")"
   if echo "${res}" | jq -e '.success == true' >/dev/null 2>&1; then
     tag="$(echo "${res}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
     [[ -z "${tag}" ]] && tag="${fallback_tag}"
@@ -353,17 +417,18 @@ VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" 
 add_inbound "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
 
-# 5.3 Hysteria2 (UDP, 3X-UI / Xray 26.x 原生协议)
+# 5.3 Hysteria2 (UDP, 3X-UI v3 / Xray 26.x 原生协议，显式指定 version:2)
 HY2_SETTINGS="$(jq -nc --arg pw "${HY2_PASS}" --arg email "${CLIENT_EMAIL}-hy2" --arg subId "${SUB_ID}" \
-  '{clients:[{auth:$pw,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+  '{version:2,clients:[{auth:$pw,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
 HY2_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
-  '{network:"hysteria",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
+  '{network:"hysteria",security:"tls",externalProxy:[],hysteriaSettings:{version:2},tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
 add_inbound "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"Hysteria2",enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
 
-# 5.4 TUIC v5 (UDP, 3X-UI / Xray 26.x 原生协议)
+# 5.4 TUIC v5 (UDP, 3X-UI v3 内置原生 QUIC 引擎: settings 需携带 certificate / private_key / sni)
 TUIC_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg pw "${TUIC_PASS}" --arg email "${CLIENT_EMAIL}-tuic" --arg subId "${SUB_ID}" \
-  '{clients:[{id:$uuid,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+  --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg host "${SHARE_HOST}" \
+  '{certificate:$cert,private_key:$key,congestion_control:"bbr",alpn:["h3"],udp_relay_mode:"native",zero_rtt_handshake:true,sni:$host,clients:[{id:$uuid,uuid:$uuid,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
 TUIC_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"tuic",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
 add_inbound "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
@@ -371,13 +436,33 @@ add_inbound "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SE
 
 # ========================= 6. 配置后台 HTTPS + 订阅页 + 路由/落地 =========================
 log "6/7 配置后台 HTTPS、2096 订阅页、客户端分流规则与服务端防断网路由..."
-ALL_SETTINGS="$(curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/all")"
+SETTING_API_PREFIX="/panel/api/setting"
+ALL_SETTINGS="$(panel_api POST "/panel/api/setting/all" 2>/dev/null || true)"
+if ! echo "${ALL_SETTINGS}" | jq -e '.success == true' >/dev/null 2>&1; then
+  SETTING_API_PREFIX="/panel/setting"
+  ALL_SETTINGS="$(panel_api POST "/panel/setting/all" 2>/dev/null || true)"
+fi
 CUR_OBJ="$(echo "${ALL_SETTINGS}" | jq '.obj')"
-XRAY_TPL="$(echo "${CUR_OBJ}" | jq -r '.xrayTemplateConfig')"
+
+# 3X-UI v3.12+ 将 Xray 模板拆分至 /panel/api/xray/，优先从新接口读取，兼容旧版 xrayTemplateConfig
+XRAY_API_MODE="v3"
+XRAY_RES="$(panel_api POST "/panel/api/xray/" 2>/dev/null || true)"
+if echo "${XRAY_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+  XRAY_TPL="$(echo "${XRAY_RES}" | jq -r '.obj' | jq -c '.xraySetting')"
+else
+  XRAY_API_MODE="legacy"
+  XRAY_TPL="$(echo "${CUR_OBJ}" | jq -r '.xrayTemplateConfig // empty')"
+fi
+if [[ -z "${XRAY_TPL}" || "${XRAY_TPL}" == "null" ]]; then
+  DEF_XRAY="$(panel_api GET "/panel/api/xray/getDefaultJsonConfig" 2>/dev/null || true)"
+  XRAY_TPL="$(echo "${DEF_XRAY}" | jq -r '.obj // empty')"
+fi
 
 # 服务端路由严格顺序: api -> geoip:private -> UDP 53(direct防手机断网) -> UDP 443(blocked禁QUIC) -> bittorrent(blocked)
 XRAY_TPL="$(echo "${XRAY_TPL}" | jq '
-  .routing.rules = [
+  .outbounds = ((.outbounds // []) | map(select(.tag != "luodi-socks" and .tag != "luodi-http")))
+  | .routing.balancers = []
+  | .routing.rules = [
     {type:"field", inboundTag:["api"], outboundTag:"api"},
     {type:"field", ip:["geoip:private"], outboundTag:"blocked"},
     {type:"field", network:"udp", port:"53", outboundTag:"direct"},
@@ -485,22 +570,40 @@ GEOIP,cn,DIRECT
 EOF
 )"
 
+IPV4_OVERRIDE=""
+[[ "${SERVER_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && IPV4_OVERRIDE="${SERVER_IP}"
+
 UPDATED_OBJ="$(echo "${CUR_OBJ}" | jq \
-  --argjson subPort "${SUB_PORT}" --arg subPath "${SUB_PATH}" --arg subDomain "${DOMAIN}" \
+  --argjson subPort "${SUB_PORT}" --arg subPath "${SUB_PATH}" --arg subDomain "${SHARE_HOST}" \
   --arg xrayTpl "${XRAY_TPL}" --arg rules "${CLIENT_RULES}" \
-  --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" \
+  --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg ipv4 "${IPV4_OVERRIDE}" \
   '
   .subEnable = true | .subPort = $subPort | .subPath = $subPath
-  | .subDomain = $subDomain | .subShowInfo = true | .subUpdates = 12
+  | .subDomain = $subDomain | .subUpdates = 12
   | .webCertFile = $cert | .webKeyFile = $key
   | .subCertFile = $cert | .subKeyFile = $key
-  | .xrayTemplateConfig = $xrayTpl
+  | (if has("subJsonEnable") then .subJsonEnable = true else . end)
+  | (if has("subInfoNodeEnable") then .subInfoNodeEnable = true else . end)
+  | (if has("subShowInfo") then .subShowInfo = true else . end)
   | (if has("subClashEnable") then .subClashEnable = true else . end)
+  | (if has("subClashEnableRouting") then .subClashEnableRouting = true else . end)
   | (if has("subClashRules") then .subClashRules = $rules else . end)
+  | (if (has("publicIpv4Override") and $ipv4 != "") then .publicIpv4Override = $ipv4 else . end)
+  | (if has("xrayTemplateConfig") then .xrayTemplateConfig = $xrayTpl else . end)
   ')"
 
-curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/update" \
-  -H "Content-Type: application/json" -d "${UPDATED_OBJ}" >/dev/null
+SET_RES="$(panel_api POST "${SETTING_API_PREFIX}/update" -H "Content-Type: application/json" -d "${UPDATED_OBJ}")"
+if ! echo "${SET_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+  warn "面板设置更新返回异常: ${SET_RES}"
+fi
+
+if [[ "${XRAY_API_MODE}" == "v3" && -n "${XRAY_TPL}" ]]; then
+  XRAY_UP_RES="$(panel_api POST "/panel/api/xray/update" --data-urlencode "xraySetting=${XRAY_TPL}")"
+  if ! echo "${XRAY_UP_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+    warn "Xray 路由模板更新返回异常: ${XRAY_UP_RES}"
+  fi
+fi
+
 systemctl restart x-ui
 sleep 3
 
