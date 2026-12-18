@@ -2,14 +2,14 @@
 set -euo pipefail
 
 # ==============================================================================
-# 3X-UI + Sing-box 极致傻瓜式全自动部署脚本
+# 3X-UI (Xray 26.x 原生四协议) 极致傻瓜式全自动部署脚本
 # 特性:
+#   - 纯 3X-UI 原生托管，无需额外安装 sing-box，省内存、统一订阅、统一统计流量
 #   - 最多只问 3 个问题（NAT起始端口 / 域名 / 可选落地IP），其余全部全自动
-#   - 支持 NAT 主机端口自动顺延: 面板(P) -> 订阅(P+1) -> VLESS(P+2) ->
+#   - NAT 主机端口自动顺延: 面板(P) -> 订阅(P+1) -> VLESS(P+2) ->
 #     VMess(P+3) -> Hysteria2(P+4/UDP) -> TUIC(P+5/UDP)
-#   - 四协议全开: VLESS-Vision-REALITY + VMess + Hysteria2 + TUIC v5
-#   - 自动申请域名 SSL 证书 / 纯 IP 证书（失败自动无缝签发 ECC IP 证书兜底）
-#   - 自动配置 1GB Swap + BBR + 防火墙 + 禁 QUIC + 完整大流量直连分流规则
+#   - 自动申请域名 SSL 证书 / IP 证书（失败自动无缝签发 ECC 证书兜底）
+#   - 自动配置后台 HTTPS + 2096 订阅页 + 完整客户端分流规则 + 服务端防断网路由
 # ==============================================================================
 
 # 使用你 fork 的 3x-ui 仓库 install.sh 地址
@@ -46,9 +46,9 @@ ask_yn() {
 clear 2>/dev/null || true
 echo -e "\033[1;35m"
 echo "=============================================================="
-echo "   3X-UI + 四协议(VLESS/VMess/Hy2/TUIC) 傻瓜式全自动部署"
+echo "   3X-UI 原生四协议 (VLESS/VMess/Hy2/TUIC) 傻瓜式一键部署"
 echo "=============================================================="
-echo -e "\033[0m只需回答最多 3 个问题，其余端口、密钥、证书、分流全部自动完成！"
+echo -e "\033[0m纯 3X-UI 原生托管（无需 sing-box），最多只问 3 个问题！"
 echo ""
 
 # 问题 1: 是否为 NAT 主机
@@ -74,6 +74,11 @@ fi
 
 # 问题 2: 域名（留空则自动签 IP 证书）
 ask "2) 请输入绑定域名(Cloudflare 灰云)，无域名直接回车(自动签IP证书)" "" DOMAIN
+NAT_ENTRY_IP=""
+if [[ "${IS_NAT}" -eq 1 && -z "${DOMAIN}" ]]; then
+  DETECTED_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+  ask "   NAT 入口 IP (若入口IP与出口IP不同请修改，相同直接回车)" "${DETECTED_IP}" NAT_ENTRY_IP
+fi
 
 # 问题 3: 是否对接固定 IP 落地
 HAS_LUODI=0
@@ -110,14 +115,14 @@ SUB_PATH="/$(openssl rand -hex 8 2>/dev/null || echo "s$(date +%s)")/"
 VMESS_WS_PATH="/$(openssl rand -hex 6 2>/dev/null || echo "ws")"
 HY2_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
 TUIC_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
-REALITY_DEST="www.microsoft.com:443"
-REALITY_SNI="www.microsoft.com"
+REALITY_DEST="www.apple.com:443"
+REALITY_SNI="www.apple.com"
 CLIENT_EMAIL="user1"
 
 echo ""
 echo "------------------- 自动端口分配预览 -------------------"
-echo "  面板端口 (TCP)        : ${PANEL_PORT}"
-echo "  订阅端口 (TCP)        : ${SUB_PORT}"
+echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT}"
+echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
 echo "  VLESS-Reality (TCP)   : ${VLESS_PORT}"
 echo "  VMess-WS-TLS (TCP)    : ${VMESS_PORT}"
 echo "  Hysteria2 (UDP)       : ${HY2_PORT}"
@@ -127,13 +132,13 @@ echo "--------------------------------------------------------"
 ask_yn "确认开始全自动部署?" "y" || exit 0
 
 # ========================= 1. 基础环境与优化 =========================
-log "1/8 安装依赖、配置 1GB Swap、开启 BBR..."
+log "1/7 安装依赖、配置 1GB Swap、开启 BBR 与放行防火墙..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq curl jq openssl uuid-runtime ca-certificates socat tar gzip >/dev/null
+  apt-get install -y -qq curl jq openssl uuid-runtime ca-certificates socat >/dev/null
 elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
-  (dnf install -y -q curl jq openssl util-linux ca-certificates socat tar gzip || yum install -y -q curl jq openssl util-linux ca-certificates socat tar gzip) >/dev/null
+  (dnf install -y -q curl jq openssl util-linux ca-certificates socat || yum install -y -q curl jq openssl util-linux ca-certificates socat) >/dev/null
 fi
 
 if [[ $(swapon --show | wc -l) -eq 0 ]]; then
@@ -153,11 +158,11 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   done
 fi
 
-SERVER_IP="$(curl -s4 --max-time 6 https://api.ipify.org || curl -s4 --max-time 6 https://ifconfig.me)"
+SERVER_IP="${NAT_ENTRY_IP:-$(curl -s4 --max-time 6 https://api.ipify.org || curl -s4 --max-time 6 https://ifconfig.me)}"
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
 
 # ========================= 2. 自动申请域名 / IP 证书 =========================
-log "2/8 自动申请 SSL 证书 (${SHARE_HOST})..."
+log "2/7 自动申请 SSL 证书 (${SHARE_HOST})..."
 CERT_DIR="/root/cert/${SHARE_HOST}"
 CERT_FILE="${CERT_DIR}/fullchain.pem"
 KEY_FILE="${CERT_DIR}/privkey.pem"
@@ -165,7 +170,6 @@ mkdir -p "${CERT_DIR}"
 
 CERT_TRUSTED=0
 if [[ "${IS_NAT}" -eq 0 ]]; then
-  # 独立 IP 机尝试用 acme.sh (Let's Encrypt) 申请标准域名/IP证书
   if [[ ! -f /root/.acme.sh/acme.sh ]]; then
     curl -s https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
   fi
@@ -175,23 +179,21 @@ if [[ "${IS_NAT}" -eq 0 ]]; then
     if /root/.acme.sh/acme.sh --issue -d "${DOMAIN}" --standalone --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "systemctl restart x-ui sing-box 2>/dev/null || true" >/dev/null 2>&1
+        --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
       CERT_TRUSTED=1
-      log "域名 Let's Encrypt 证书申请成功！"
+      log "域名 Let's Encrypt 证书申请成功: ${CERT_FILE}"
     fi
   else
-    # 尝试 Let's Encrypt 短期 IP 证书 (支持 --certificate-profile shortlived)
     if /root/.acme.sh/acme.sh --issue -d "${SERVER_IP}" --standalone --certificate-profile shortlived --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${SERVER_IP}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "systemctl restart x-ui sing-box 2>/dev/null || true" >/dev/null 2>&1
+        --reloadcmd "x-ui restart 2>/dev/null || systemctl restart x-ui" >/dev/null 2>&1
       CERT_TRUSTED=1
-      log "公网 IP 免费 CA 证书申请成功！"
+      log "公网 IP 免费 CA 证书申请成功: ${CERT_FILE}"
     fi
   fi
 fi
 
-# 若为 NAT 机(无80端口)或公网 CA 申请失败，自动签发 10 年期 ECC 证书(同时包含域名与IP SAN)
 if [[ "${CERT_TRUSTED}" -eq 0 ]]; then
   warn "公网 80 端口验证不可用(如 NAT 机或未解析完成)，自动签发 10 年期 ECC 证书兜底..."
   SAN_VAL="IP:${SERVER_IP}"
@@ -207,9 +209,9 @@ INSECURE_FLAG=1
 [[ "${CERT_TRUSTED}" -eq 1 ]] && INSECURE_FLAG=0
 
 # ========================= 3. 安装与初始化 3X-UI =========================
-log "3/8 安装 3X-UI..."
+log "3/7 安装 3X-UI..."
 if ! command -v x-ui >/dev/null 2>&1; then
-  printf "n\n" | bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
+  yes n | head -n 10 | bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
 fi
 command -v x-ui >/dev/null 2>&1 || err "3X-UI 安装失败"
 
@@ -220,7 +222,7 @@ systemctl restart x-ui
 sleep 3
 
 # ========================= 4. 生成 Reality 密钥与 UUID =========================
-log "4/8 生成 Reality 密钥对与用户 UUID..."
+log "4/7 生成 Reality 密钥对与用户凭据..."
 XRAY_BIN="$(find /usr/local/x-ui/bin -maxdepth 1 -type f -name 'xray-linux-*' | head -n 1)"
 [[ -x "${XRAY_BIN}" ]] || err "未找到 Xray 可执行文件"
 
@@ -231,51 +233,86 @@ SHORT_ID="$(openssl rand -hex 8)"
 CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 SUB_ID="$(openssl rand -hex 8)"
 
-# ========================= 5. 3X-UI API 注入 VLESS + VMess + 路由 + 订阅 =========================
-log "5/8 通过 3X-UI API 创建 VLESS-Reality 与 VMess 入站..."
-BASE_URL="http://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}"
+# ========================= 5. 3X-UI API 原生创建四协议入站 =========================
+log "5/7 通过 3X-UI 原生 API 创建四协议入站 (VLESS / VMess / Hysteria2 / TUIC)..."
 COOKIE_JAR="$(mktemp)"
 trap 'rm -f "${COOKIE_JAR}"' EXIT
 
-LOGIN_RES="$(curl -s -c "${COOKIE_JAR}" -X POST "${BASE_URL}/login" -d "username=${PANEL_USER}&password=${PANEL_PASS}")"
-echo "${LOGIN_RES}" | jq -e '.success == true' >/dev/null 2>&1 || err "面板 API 登录失败: ${LOGIN_RES}"
+BASE_URL=""
+LOGIN_RES=""
+for TRY_SCHEME in http https; do
+  TRY_URL="${TRY_SCHEME}://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}"
+  RES="$(curl -sk --max-time 8 -c "${COOKIE_JAR}" -X POST "${TRY_URL}/login" -d "username=${PANEL_USER}&password=${PANEL_PASS}" 2>/dev/null || true)"
+  if echo "${RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+    BASE_URL="${TRY_URL}"
+    LOGIN_RES="${RES}"
+    break
+  fi
+done
+[[ -n "${BASE_URL}" ]] || err "面板 API 登录失败 (已尝试 http/https): ${LOGIN_RES}"
 
 SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}'
+ALL_INBOUND_TAGS='[]'
 
-# 5.1 VLESS + Vision + REALITY 入站
+add_inbound() {
+  local name="$1" payload="$2" fallback_tag="$3"
+  local res tag
+  res="$(curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/api/inbounds/add" \
+    -H "Content-Type: application/json" -d "${payload}")"
+  if echo "${res}" | jq -e '.success == true' >/dev/null 2>&1; then
+    tag="$(echo "${res}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
+    [[ -z "${tag}" ]] && tag="${fallback_tag}"
+    ALL_INBOUND_TAGS="$(echo "${ALL_INBOUND_TAGS}" | jq --arg t "${tag}" '. + [$t]')"
+    log "  ✓ 已创建入站: ${name} (Tag: ${tag})"
+  else
+    warn "  ✗ 创建 ${name} 返回异常: ${res}"
+  fi
+}
+
+# 5.1 VLESS + Vision + REALITY (TCP)
 VLESS_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg email "${CLIENT_EMAIL}" --arg subId "${SUB_ID}" \
   '{clients:[{id:$uuid,flow:"xtls-rprx-vision",email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}],decryption:"none",fallbacks:[]}')"
 VLESS_STREAM="$(jq -nc --arg dest "${REALITY_DEST}" --arg sni "${REALITY_SNI}" --arg priv "${PRIVATE_KEY}" --arg pub "${PUBLIC_KEY}" --arg sid "${SHORT_ID}" \
-  '{network:"tcp",security:"reality",externalProxy:[],realitySettings:{show:false,xver:0,dest:$dest,serverNames:[$sni],privateKey:$priv,minClientVer:"",maxClientVer:"",maxTimediff:0,shortIds:[$sid],settings:{publicKey:$pub,fingerprint:"chrome",serverName:"",spiderX:"/"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
+  '{network:"tcp",security:"reality",externalProxy:[],realitySettings:{show:false,xver:0,dest:$dest,target:$dest,serverNames:[$sni],privateKey:$priv,minClientVer:"",maxClientVer:"",maxTimediff:0,shortIds:[$sid],settings:{publicKey:$pub,fingerprint:"chrome",serverName:"",spiderX:"/"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
+add_inbound "VLESS-Reality" "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:"VLESS-Reality",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VLESS_PORT}"
 
-ADD_VLESS="$(curl -s -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/api/inbounds/add" -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
-    '{up:0,down:0,total:0,remark:"VLESS-Reality",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')")"
-VLESS_TAG="$(echo "${ADD_VLESS}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
-[[ -z "${VLESS_TAG}" ]] && VLESS_TAG="inbound-${VLESS_PORT}"
-
-# 5.2 VMess + WS + TLS 入站
+# 5.2 VMess + WS + TLS (TCP)
 VMESS_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg email "${CLIENT_EMAIL}-vmess" --arg subId "${SUB_ID}" \
   '{clients:[{id:$uuid,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
-VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" \
-  '{network:"ws",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["http/1.1"],settings:{allowInsecure:true,fingerprint:"chrome"}},wsSettings:{acceptProxyProtocol:false,path:$path,host:$host,headers:{}}}')"
+VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
+  '{network:"ws",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["http/1.1"],settings:{allowInsecure:($insec==1),fingerprint:"chrome"}},wsSettings:{acceptProxyProtocol:false,path:$path,host:$host,headers:{}}}')"
+add_inbound "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
 
-ADD_VMESS="$(curl -s -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/api/inbounds/add" -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
-    '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')")"
-VMESS_TAG="$(echo "${ADD_VMESS}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
-[[ -z "${VMESS_TAG}" ]] && VMESS_TAG="inbound-${VMESS_PORT}"
+# 5.3 Hysteria2 (UDP, 3X-UI / Xray 26.x 原生协议)
+HY2_SETTINGS="$(jq -nc --arg pw "${HY2_PASS}" --arg email "${CLIENT_EMAIL}-hy2" --arg subId "${SUB_ID}" \
+  '{clients:[{auth:$pw,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+HY2_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
+  '{network:"hysteria",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
+add_inbound "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:"Hysteria2",enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
 
-# 5.3 更新面板订阅、HTTPS证书、服务端路由(禁QUIC + 多落地负载均衡)
-log "6/8 写入 3X-UI 订阅、证书与服务端路由/落地配置..."
-ALL_SETTINGS="$(curl -s -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/all")"
+# 5.4 TUIC v5 (UDP, 3X-UI / Xray 26.x 原生协议)
+TUIC_SETTINGS="$(jq -nc --arg uuid "${CLIENT_UUID}" --arg pw "${TUIC_PASS}" --arg email "${CLIENT_EMAIL}-tuic" --arg subId "${SUB_ID}" \
+  '{clients:[{id:$uuid,password:$pw,email:$email,limitIp:0,totalGB:0,expiryTime:0,enable:true,tgId:"",subId:$subId,reset:0}]}')"
+TUIC_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
+  '{network:"tuic",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
+add_inbound "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:"TUIC-v5",enable:true,expiryTime:0,listen:"",port:$port,protocol:"tuic",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TUIC_PORT}"
+
+# ========================= 6. 配置后台 HTTPS + 订阅页 + 路由/落地 =========================
+log "6/7 配置后台 HTTPS、2096 订阅页、客户端分流规则与服务端防断网路由..."
+ALL_SETTINGS="$(curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/all")"
 CUR_OBJ="$(echo "${ALL_SETTINGS}" | jq '.obj')"
 XRAY_TPL="$(echo "${CUR_OBJ}" | jq -r '.xrayTemplateConfig')"
 
+# 服务端路由严格顺序: api -> geoip:private -> UDP 53(direct防手机断网) -> UDP 443(blocked禁QUIC) -> bittorrent(blocked)
 XRAY_TPL="$(echo "${XRAY_TPL}" | jq '
   .routing.rules = [
     {type:"field", inboundTag:["api"], outboundTag:"api"},
     {type:"field", ip:["geoip:private"], outboundTag:"blocked"},
+    {type:"field", network:"udp", port:"53", outboundTag:"direct"},
     {type:"field", network:"udp", port:"443", outboundTag:"blocked"},
     {type:"field", protocol:["bittorrent"], outboundTag:"blocked"}
   ]
@@ -298,11 +335,11 @@ fi
 if [[ "${HAS_LUODI}" -eq 1 ]]; then
   XRAY_TPL="$(echo "${XRAY_TPL}" | jq \
     --argjson sel "${BALANCER_SELECTORS}" --arg fb "${FALLBACK_TAG}" \
-    --arg t1 "${VLESS_TAG}" --arg t2 "${VMESS_TAG}" \
+    --argjson inTags "${ALL_INBOUND_TAGS}" \
     '
     .observatory = {subjectSelector:$sel, probeURL:"https://www.gstatic.com/generate_204", probeInterval:"1m", enableConcurrency:true}
     | .routing.balancers = [{tag:"luodi-auto", selector:$sel, fallbackTag:$fb, strategy:{type:"leastPing"}}]
-    | .routing.rules += [{type:"field", inboundTag:[$t1, $t2], balancerTag:"luodi-auto"}]
+    | .routing.rules += [{type:"field", inboundTag:$inTags, balancerTag:"luodi-auto"}]
     ')"
 fi
 
@@ -394,95 +431,43 @@ UPDATED_OBJ="$(echo "${CUR_OBJ}" | jq \
   | (if has("subClashRules") then .subClashRules = $rules else . end)
   ')"
 
-curl -s -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/update" \
+curl -sk -b "${COOKIE_JAR}" -X POST "${BASE_URL}/panel/setting/update" \
   -H "Content-Type: application/json" -d "${UPDATED_OBJ}" >/dev/null
 systemctl restart x-ui
+sleep 3
 
-# ========================= 6. 部署 Sing-box (Hysteria2 + TUIC v5) =========================
-log "7/8 部署轻量级 sing-box 服务 (承载 Hysteria2 + TUIC v5)..."
-ARCH="$(uname -m)"
-case "${ARCH}" in
-  x86_64|amd64) SB_ARCH="amd64" ;;
-  aarch64|arm64) SB_ARCH="arm64" ;;
-  *) err "不支持的 CPU 架构: ${ARCH}" ;;
-esac
+# ========================= 7. 服务与端口自检 + 输出汇总 =========================
+log "7/7 执行服务状态与端口监听自检，并保存汇总至 /root/nodes-info.txt ..."
 
-if [[ ! -x /usr/local/bin/sing-box ]]; then
-  SB_VER="$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name' | sed 's/^v//')"
-  [[ -n "${SB_VER}" && "${SB_VER}" != "null" ]] || SB_VER="1.11.4"
-  SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-${SB_ARCH}.tar.gz"
-  TMP_SB="$(mktemp -d)"
-  curl -sL "${SB_URL}" -o "${TMP_SB}/sb.tar.gz"
-  tar -xzf "${TMP_SB}/sb.tar.gz" -C "${TMP_SB}"
-  install -m 755 "${TMP_SB}/sing-box-${SB_VER}-linux-${SB_ARCH}/sing-box" /usr/local/bin/sing-box
-  rm -rf "${TMP_SB}"
-fi
+check_svc() {
+  if systemctl is-active --quiet "$1"; then
+    echo -e "  \033[1;32m✓\033[0m 服务 $1 运行正常"
+  else
+    echo -e "  \033[1;31m✗\033[0m 服务 $1 未运行！请执行 journalctl -u $1 -n 30 排查"
+  fi
+}
 
-mkdir -p /etc/sing-box
-SB_OUTBOUNDS='[{"type":"direct","tag":"direct"}]'
-SB_FINAL="direct"
+check_port() {
+  local proto="$1" port="$2" name="$3"
+  local flag="-tln"
+  [[ "${proto}" == "udp" ]] && flag="-uln"
+  if ss "${flag}" 2>/dev/null | grep -qE "[:.]${port}\b"; then
+    echo -e "  \033[1;32m✓\033[0m ${name} (${proto^^} ${port}) 监听正常"
+  else
+    echo -e "  \033[1;31m✗\033[0m ${name} (${proto^^} ${port}) 未检测到监听"
+  fi
+}
 
-if [[ -n "${SOCKS_ADDR}" && -n "${SOCKS_PORT}" ]]; then
-  SB_OUTBOUNDS="$(echo "${SB_OUTBOUNDS}" | jq \
-    --arg a "${SOCKS_ADDR}" --argjson p "${SOCKS_PORT}" --arg u "${SOCKS_USER}" --arg pw "${SOCKS_PASS}" \
-    '. + [if $u != "" then {type:"socks",tag:"luodi-socks",server:$a,server_port:$p,username:$u,password:$pw} else {type:"socks",tag:"luodi-socks",server:$a,server_port:$p} end]')"
-  SB_FINAL="luodi-socks"
-elif [[ -n "${HTTP_ADDR}" && -n "${HTTP_PORT}" ]]; then
-  SB_OUTBOUNDS="$(echo "${SB_OUTBOUNDS}" | jq \
-    --arg a "${HTTP_ADDR}" --argjson p "${HTTP_PORT}" --arg u "${HTTP_USER}" --arg pw "${HTTP_PASS}" \
-    '. + [if $u != "" then {type:"http",tag:"luodi-http",server:$a,server_port:$p,username:$u,password:$pw} else {type:"http",tag:"luodi-http",server:$a,server_port:$p} end]')"
-  SB_FINAL="luodi-http"
-fi
-
-jq -n \
-  --argjson hy2Port "${HY2_PORT}" --arg hy2Pass "${HY2_PASS}" \
-  --argjson tuicPort "${TUIC_PORT}" --arg uuid "${CLIENT_UUID}" --arg tuicPass "${TUIC_PASS}" \
-  --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" \
-  --argjson outbounds "${SB_OUTBOUNDS}" --arg final "${SB_FINAL}" \
-  '{
-    log: { level: "warn" },
-    inbounds: [
-      {
-        type: "hysteria2",
-        tag: "hy2-in",
-        listen: "::",
-        listen_port: $hy2Port,
-        users: [{ password: $hy2Pass }],
-        tls: { enabled: true, certificate_path: $cert, key_path: $key }
-      },
-      {
-        type: "tuic",
-        tag: "tuic-in",
-        listen: "::",
-        listen_port: $tuicPort,
-        users: [{ uuid: $uuid, password: $tuicPass }],
-        congestion_control: "bbr",
-        tls: { enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key }
-      }
-    ],
-    outbounds: $outbounds,
-    route: { final: $final }
-  }' > /etc/sing-box/config.json
-
-cat > /etc/systemd/system/sing-box.service <<'EOF'
-[Unit]
-Description=sing-box service (Hysteria2 & TUIC)
-After=network.target
-
-[Service]
-ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable --now sing-box >/dev/null 2>&1
-
-# ========================= 7. 生成四协议链接并保存汇总 =========================
-log "8/8 生成部署汇总并保存至 /root/nodes-info.txt ..."
+echo ""
+echo "---------------------- 部署自检报告 ----------------------"
+check_svc "x-ui"
+check_port "tcp" "${PANEL_PORT}" "3X-UI 后台面板"
+check_port "tcp" "${SUB_PORT}"   "订阅服务"
+check_port "tcp" "${VLESS_PORT}" "VLESS-Reality"
+check_port "tcp" "${VMESS_PORT}" "VMess-WS-TLS"
+check_port "udp" "${HY2_PORT}"   "Hysteria2"
+check_port "udp" "${TUIC_PORT}"  "TUIC v5"
+echo "----------------------------------------------------------"
 
 VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#VLESS-Reality"
 VMESS_B64="$(jq -nc --arg add "${SHARE_HOST}" --arg port "${VMESS_PORT}" --arg id "${CLIENT_UUID}" --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" \
@@ -495,13 +480,13 @@ cat > /root/nodes-info.txt <<EOF
 ==================================================================
   部署完成！(已保存至 /root/nodes-info.txt，随时可 cat 查看)
 ==================================================================
-[3X-UI 管理面板]
+[3X-UI 后台管理面板 (HTTPS)]
   地址 : https://${SHARE_HOST}:${PANEL_PORT}/${PANEL_PATH}
   账号 : ${PANEL_USER}
   密码 : ${PANEL_PASS}
   证书 : ${CERT_FILE} (信任CA=${CERT_TRUSTED})
 
-[3X-UI 订阅链接 (含 VLESS-Reality + VMess + 完整分流规则)]
+[统一 HTTPS 订阅链接 (含四协议 + 完整分流规则)]
   https://${SHARE_HOST}:${SUB_PORT}${SUB_PATH}${SUB_ID}
 
 [四协议单节点直链]
