@@ -29,7 +29,7 @@ save_state() {
   prev_umask="$(umask)"
   umask 077
   {
-    for _k in NAT_BASE_PORT IS_NAT PANEL_PORT SUB_PORT VLESS_PORT VMESS_PORT HY2_PORT TUIC_PORT \
+    for _k in NAT_BASE_PORT IS_NAT PANEL_PORT SUB_PORT VLESS_PORT VMESS_PORT TROJAN_PORT HY2_PORT TUIC_PORT \
               SERVER_IP DOMAIN SHARE_HOST CF_TOKEN HAS_LUODI SOCKS_ADDR SOCKS_PORT SOCKS_USER SOCKS_PASS \
               HTTP_ADDR HTTP_PORT HTTP_USER HTTP_PASS FALLBACK_TAG \
               PANEL_USER PANEL_PASS PANEL_PATH SUB_PATH VMESS_WS_PATH \
@@ -50,6 +50,7 @@ recover_legacy_state() {
   SUB_PORT="${SUB_PORT:-2096}"
   VLESS_PORT="${VLESS_PORT:-443}"
   VMESS_PORT="${VMESS_PORT:-8443}"
+  TROJAN_PORT="${TROJAN_PORT:-2083}"
   HY2_PORT="${HY2_PORT:-443}"
   TUIC_PORT="${TUIC_PORT:-8443}"
   PANEL_USER="${PANEL_USER:-admin}"
@@ -205,7 +206,7 @@ if [[ "${HAS_EXISTING}" -eq 1 ]]; then
     echo "  域名 / 主机           : ${SHARE_HOST:-未检测}"
     echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT} (/${PANEL_PATH})"
     echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
-    echo "  四协议端口            : VLESS=${VLESS_PORT} / VMess=${VMESS_PORT} / Hy2=${HY2_PORT} / TUIC=${TUIC_PORT}"
+    echo "  五协议端口            : VLESS=${VLESS_PORT} / VMess=${VMESS_PORT} / Trojan=${TROJAN_PORT:-2083} / Hy2=${HY2_PORT} / TUIC=${TUIC_PORT}"
     echo "----------------------------------------------------------"
   fi
 fi
@@ -225,12 +226,14 @@ if [[ -n "${NAT_BASE_PORT}" ]]; then
   VMESS_PORT=$((NAT_BASE_PORT + 3))
   HY2_PORT=$((NAT_BASE_PORT + 4))
   TUIC_PORT=$((NAT_BASE_PORT + 5))
+  TROJAN_PORT=$((NAT_BASE_PORT + 6))
 else
   IS_NAT=0
   PANEL_PORT=2053
   SUB_PORT=2096
   VLESS_PORT=443
   VMESS_PORT=8443
+  TROJAN_PORT=2083
   HY2_PORT=443     # UDP 443，与 VLESS TCP 443 互不冲突
   TUIC_PORT=8443   # UDP 8443，与 VMess TCP 8443 互不冲突
 fi
@@ -308,6 +311,7 @@ echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT}"
 echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
 echo "  VLESS-Reality (TCP)   : ${VLESS_PORT}"
 echo "  VMess-WS-TLS (TCP)    : ${VMESS_PORT}"
+echo "  Trojan-TLS (TCP)      : ${TROJAN_PORT}"
 echo "  Hysteria2 (UDP)       : ${HY2_PORT}"
 echo "  TUIC v5 (UDP)         : ${TUIC_PORT}"
 echo "  域名 / 证书模式       : ${DOMAIN:-自动公网IP证书}"
@@ -337,7 +341,7 @@ if ! sysctl net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then
 fi
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  for p in "${PANEL_PORT}/tcp" "${SUB_PORT}/tcp" "${VLESS_PORT}/tcp" "${VMESS_PORT}/tcp" "${HY2_PORT}/udp" "${TUIC_PORT}/udp" "80/tcp"; do
+  for p in "${PANEL_PORT}/tcp" "${SUB_PORT}/tcp" "${VLESS_PORT}/tcp" "${VMESS_PORT}/tcp" "${TROJAN_PORT}/tcp" "${HY2_PORT}/udp" "${TUIC_PORT}/udp" "80/tcp"; do
     ufw allow "${p}" >/dev/null 2>&1 || true
   done
 fi
@@ -561,9 +565,28 @@ cleanup_existing_inbound() {
     panel_api POST "/panel/api/inbounds/del/${id}" >/dev/null 2>&1 || true
   done
 }
+# 补齐旧 state 中可能缺失的 TROJAN_PORT，并按域名 A 记录前缀生成入站名称前缀
+if [[ -z "${TROJAN_PORT:-}" ]]; then
+  if [[ "${IS_NAT:-0}" -eq 1 && -n "${NAT_BASE_PORT:-}" ]]; then
+    TROJAN_PORT=$((NAT_BASE_PORT + 6))
+  else
+    TROJAN_PORT=2083
+  fi
+fi
+NODE_PREFIX=""
+if [[ -n "${DOMAIN:-}" ]]; then
+  NODE_PREFIX="${DOMAIN%%.*}-"
+fi
+REMARK_VLESS="${NODE_PREFIX}vless+reality+tls"
+REMARK_VMESS="${NODE_PREFIX}vmess+ws+tls"
+REMARK_TROJAN="${NODE_PREFIX}trojan+tls"
+REMARK_HY2="${NODE_PREFIX}hysteria2"
+REMARK_TUIC="${NODE_PREFIX}tuic-v5"
+
 if [[ "${REPAIR_MODE}" -eq 0 ]]; then
   cleanup_existing_inbound "vless"    "${VLESS_PORT}"
   cleanup_existing_inbound "vmess"    "${VMESS_PORT}"
+  cleanup_existing_inbound "trojan"   "${TROJAN_PORT}"
   cleanup_existing_inbound "hysteria" "${HY2_PORT}"
   cleanup_existing_inbound "tuic"     "${TUIC_PORT}"
 fi
@@ -605,42 +628,48 @@ ensure_inbound() {
 VLESS_SETTINGS='{"clients":[],"decryption":"none","fallbacks":[]}'
 VLESS_STREAM="$(jq -nc --arg dest "${REALITY_DEST}" --arg sni "${REALITY_SNI}" --arg priv "${PRIVATE_KEY}" --arg pub "${PUBLIC_KEY}" --arg sid "${SHORT_ID}" \
   '{network:"tcp",security:"reality",externalProxy:[],realitySettings:{show:false,xver:0,dest:$dest,target:$dest,serverNames:[$sni],privateKey:$priv,minClientVer:"",maxClientVer:"",maxTimediff:0,shortIds:[$sid],settings:{publicKey:$pub,fingerprint:"chrome",serverName:"",spiderX:"/"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
-ensure_inbound "vless" "VLESS-Reality" "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
-  '{up:0,down:0,total:0,remark:"VLESS-Reality",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VLESS_PORT}"
+ensure_inbound "vless" "${REMARK_VLESS}" "$(jq -nc --arg r "${REMARK_VLESS}" --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:$r,enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VLESS_PORT}"
 
 # 5.2 VMess + WS + TLS (TCP)
 VMESS_SETTINGS='{"clients":[]}'
 VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"ws",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["http/1.1"],settings:{allowInsecure:($insec==1),fingerprint:"chrome"}},wsSettings:{acceptProxyProtocol:false,path:$path,host:$host,headers:{}}}')"
-ensure_inbound "vmess" "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
-  '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
+ensure_inbound "vmess" "${REMARK_VMESS}" "$(jq -nc --arg r "${REMARK_VMESS}" --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:$r,enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
 
-# 5.3 Hysteria2 (UDP, 3X-UI v3 / Xray 26.x 原生协议，显式指定 version:2)
+# 5.3 Trojan + TLS (TCP)
+TROJAN_SETTINGS='{"clients":[],"fallbacks":[]}'
+TROJAN_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
+  '{network:"tcp",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h2","http/1.1"],settings:{allowInsecure:($insec==1),fingerprint:"chrome"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
+ensure_inbound "trojan" "${REMARK_TROJAN}" "$(jq -nc --arg r "${REMARK_TROJAN}" --argjson port "${TROJAN_PORT}" --arg s "${TROJAN_SETTINGS}" --arg st "${TROJAN_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:$r,enable:true,expiryTime:0,listen:"",port:$port,protocol:"trojan",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TROJAN_PORT}"
+
+# 5.4 Hysteria2 (UDP, 3X-UI v3 / Xray 26.x 原生协议，显式指定 version:2)
 HY2_SETTINGS='{"version":2,"clients":[]}'
 HY2_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"hysteria",security:"tls",externalProxy:[],hysteriaSettings:{version:2},tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
-ensure_inbound "hysteria" "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
-  '{up:0,down:0,total:0,remark:"Hysteria2",enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
+ensure_inbound "hysteria" "${REMARK_HY2}" "$(jq -nc --arg r "${REMARK_HY2}" --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:$r,enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
 
-# 5.4 TUIC v5 (UDP, 3X-UI v3 内置原生 QUIC 引擎: settings 需携带 certificate / private_key / sni)
+# 5.5 TUIC v5 (UDP, 3X-UI v3 内置原生 QUIC 引擎: settings 需携带 certificate / private_key / sni)
 TUIC_SETTINGS="$(jq -nc --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg host "${SHARE_HOST}" \
   '{certificate:$cert,private_key:$key,congestion_control:"bbr",alpn:["h3"],udp_relay_mode:"native",zero_rtt_handshake:true,sni:$host,clients:[]}')"
 TUIC_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"tuic",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
-ensure_inbound "tuic" "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
-  '{up:0,down:0,total:0,remark:"TUIC-v5",enable:true,expiryTime:0,listen:"",port:$port,protocol:"tuic",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TUIC_PORT}"
+ensure_inbound "tuic" "${REMARK_TUIC}" "$(jq -nc --arg r "${REMARK_TUIC}" --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
+  '{up:0,down:0,total:0,remark:$r,enable:true,expiryTime:0,listen:"",port:$port,protocol:"tuic",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TUIC_PORT}"
 
-# 5.5 检查 / 创建唯一默认客户端 admin（无期限、无流量上限，同时关联全部 4 个入站）
+# 5.6 检查 / 创建唯一默认客户端 admin（无期限、无流量上限，同时关联全部 5 个入站）
 ADMIN_EXIST=0
 if [[ "${REPAIR_MODE}" -eq 1 ]]; then
   ADMIN_CHECK="$(panel_api GET "/panel/api/clients/get/${CLIENT_EMAIL}" 2>/dev/null || true)"
   if echo "${ADMIN_CHECK}" | jq -e '.success == true and .obj != null' >/dev/null 2>&1; then
     ADMIN_EXIST=1
-    # 同步已有客户端的 subId / uuid / auth / password，并自动补挂缺失入站
     ATTACH_RES="$(panel_api POST "/panel/api/clients/${CLIENT_EMAIL}/attach" -H "Content-Type: application/json" \
       -d "$(jq -nc --argjson ids "${ALL_INBOUND_IDS}" '{inboundIds:$ids}')" 2>/dev/null || true)"
     NEED_RESTART=1
-    log "  ✓ 已存在客户端 ${CLIENT_EMAIL}，已确认并补齐全部 4 个入站关联"
+    log "  ✓ 已存在客户端 ${CLIENT_EMAIL}，已确认并补齐全部 5 个入站关联"
   fi
 fi
 
@@ -897,18 +926,20 @@ echo "---------------------- 部署自检报告 ----------------------"
 check_svc "x-ui"
 check_port "tcp" "${PANEL_PORT}" "3X-UI 后台面板"
 check_port "tcp" "${SUB_PORT}"   "订阅服务"
-check_port "tcp" "${VLESS_PORT}" "VLESS-Reality"
-check_port "tcp" "${VMESS_PORT}" "VMess-WS-TLS"
-check_port "udp" "${HY2_PORT}"   "Hysteria2"
-check_port "udp" "${TUIC_PORT}"  "TUIC v5"
+check_port "tcp" "${VLESS_PORT}"  "${REMARK_VLESS}"
+check_port "tcp" "${VMESS_PORT}"  "${REMARK_VMESS}"
+check_port "tcp" "${TROJAN_PORT}" "${REMARK_TROJAN}"
+check_port "udp" "${HY2_PORT}"    "${REMARK_HY2}"
+check_port "udp" "${TUIC_PORT}"   "${REMARK_TUIC}"
 echo "----------------------------------------------------------"
 
-VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#VLESS-Reality"
-VMESS_B64="$(jq -nc --arg add "${SHARE_HOST}" --arg port "${VMESS_PORT}" --arg id "${CLIENT_UUID}" --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" \
-  '{v:"2",ps:"VMess-WS-TLS",add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$host,path:$path,tls:"tls",sni:$host,allowInsecure:true}' | base64 -w 0)"
+VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK_VLESS}"
+VMESS_B64="$(jq -nc --arg ps "${REMARK_VMESS}" --arg add "${SHARE_HOST}" --arg port "${VMESS_PORT}" --arg id "${CLIENT_UUID}" --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" \
+  '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$host,path:$path,tls:"tls",sni:$host,allowInsecure:true}' | base64 -w 0)"
 VMESS_LINK="vmess://${VMESS_B64}"
-HY2_LINK="hysteria2://${HY2_PASS}@${SHARE_HOST}:${HY2_PORT}?sni=${SHARE_HOST}&insecure=${INSECURE_FLAG}#Hysteria2"
-TUIC_LINK="tuic://${CLIENT_UUID}:${TUIC_PASS}@${SHARE_HOST}:${TUIC_PORT}?congestion_control=bbr&alpn=h3&sni=${SHARE_HOST}&allow_insecure=${INSECURE_FLAG}#TUIC-v5"
+TROJAN_LINK="trojan://${TUIC_PASS}@${SHARE_HOST}:${TROJAN_PORT}?type=tcp&security=tls&sni=${SHARE_HOST}&fp=chrome&allowInsecure=${INSECURE_FLAG}#${REMARK_TROJAN}"
+HY2_LINK="hysteria2://${HY2_PASS}@${SHARE_HOST}:${HY2_PORT}?sni=${SHARE_HOST}&insecure=${INSECURE_FLAG}#${REMARK_HY2}"
+TUIC_LINK="tuic://${CLIENT_UUID}:${TUIC_PASS}@${SHARE_HOST}:${TUIC_PORT}?congestion_control=bbr&alpn=h3&sni=${SHARE_HOST}&allow_insecure=${INSECURE_FLAG}#${REMARK_TUIC}"
 
 cat > /root/nodes-info.txt <<EOF
 ==================================================================
@@ -920,20 +951,23 @@ cat > /root/nodes-info.txt <<EOF
   密码 : ${PANEL_PASS}
   证书 : ${CERT_FILE} (信任CA=${CERT_TRUSTED})
 
-[统一 HTTPS 订阅链接 (含四协议 + 完整分流规则)]
+[统一 HTTPS 订阅链接 (含五协议 + 完整分流规则)]
   https://${SHARE_HOST}:${SUB_PORT}${SUB_PATH}${SUB_ID}
 
-[四协议单节点直链]
-1) VLESS + Vision + REALITY (TCP ${VLESS_PORT}):
+[五协议单节点直链]
+1) ${REMARK_VLESS} (TCP ${VLESS_PORT}):
 ${VLESS_LINK}
 
-2) VMess + WS + TLS (TCP ${VMESS_PORT}):
+2) ${REMARK_VMESS} (TCP ${VMESS_PORT}):
 ${VMESS_LINK}
 
-3) Hysteria2 (UDP ${HY2_PORT}):
+3) ${REMARK_TROJAN} (TCP ${TROJAN_PORT}):
+${TROJAN_LINK}
+
+4) ${REMARK_HY2} (UDP ${HY2_PORT}):
 ${HY2_LINK}
 
-4) TUIC v5 (UDP ${TUIC_PORT}):
+5) ${REMARK_TUIC} (UDP ${TUIC_PORT}):
 ${TUIC_LINK}
 ==================================================================
 EOF
