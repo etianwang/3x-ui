@@ -79,13 +79,17 @@ ensure_base_deps() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq curl jq openssl uuid-runtime ca-certificates socat iproute2 procps cron tar gzip >/dev/null
+    apt-get clean >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
+    dnf clean all >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1; then
     yum install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
+    yum clean all >/dev/null 2>&1 || true
   elif command -v zypper >/dev/null 2>&1; then
     zypper refresh >/dev/null 2>&1 || true
     zypper --non-interactive install -y curl jq openssl util-linux ca-certificates socat iproute2 procps cron tar gzip >/dev/null
+    zypper clean --all >/dev/null 2>&1 || true
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed curl jq openssl util-linux ca-certificates socat iproute2 procps cronie tar gzip >/dev/null
   elif command -v apk >/dev/null 2>&1; then
@@ -460,13 +464,31 @@ ask_yn "确认开始全自动部署?" "y" || exit 0
 fi
 
 # ========================= 1. 基础环境与优化 =========================
-log "1/7 校验基础依赖、配置 1GB Swap、开启 BBR 与放行防火墙..."
+log "1/7 校验基础依赖、按磁盘余量配置 Swap、开启 BBR 与放行防火墙..."
 ensure_base_deps || true
 
-if [[ $(swapon --show | wc -l) -eq 0 ]]; then
-  fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
-  chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
-  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+if [[ $(swapon --show 2>/dev/null | wc -l) -eq 0 ]]; then
+  _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+  _swap_mb=0
+  if [[ "${_avail_mb:-0}" -ge 3000 ]]; then
+    _swap_mb=1024
+  elif [[ "${_avail_mb:-0}" -ge 1800 ]]; then
+    _swap_mb=512
+  elif [[ "${_avail_mb:-0}" -ge 900 ]]; then
+    _swap_mb=256
+  fi
+  if [[ "${_swap_mb}" -gt 0 ]]; then
+    log "根分区剩余 ${_avail_mb}MB，安全创建 ${_swap_mb}MB Swap..."
+    if (fallocate -l "${_swap_mb}M" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="${_swap_mb}" status=none) \
+      && chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1; then
+      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    else
+      rm -f /swapfile 2>/dev/null || true
+      warn "创建 Swap 失败，已自动清理残余文件并继续安装"
+    fi
+  else
+    warn "根分区仅剩 ${_avail_mb:-?}MB（< 900MB），自动跳过创建 Swap 以免占满磁盘！"
+  fi
 fi
 
 if ! sysctl net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then

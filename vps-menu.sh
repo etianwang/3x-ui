@@ -261,10 +261,11 @@ ensure_pkgs() {
         APT_UPDATED=1
       fi
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+      apt-get clean >/dev/null 2>&1 || true
       ;;
-    dnf) dnf install -y -q "${missing[@]}" ;;
-    yum) yum install -y -q "${missing[@]}" ;;
-    zypper) zypper --non-interactive install -y "${missing[@]}" ;;
+    dnf) dnf install -y -q "${missing[@]}" && dnf clean all >/dev/null 2>&1 || true ;;
+    yum) yum install -y -q "${missing[@]}" && yum clean all >/dev/null 2>&1 || true ;;
+    zypper) zypper --non-interactive install -y "${missing[@]}" && zypper clean --all >/dev/null 2>&1 || true ;;
     pacman) pacman -Sy --noconfirm --needed "${missing[@]}" ;;
     apk) apk add --no-cache "${missing[@]}" ;;
     brew)
@@ -1854,9 +1855,18 @@ action_manage_swap() {
   read -rp "选择: " sub
   case "$sub" in
     1)
-      read -rp "请输入期望 Swap 大小 (MB) [默认 1024]: " size_mb
-      size_mb="${size_mb:-1024}"
+      local avail_mb suggest_mb
+      avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+      suggest_mb=1024
+      [[ "${avail_mb:-0}" -lt 1500 ]] && suggest_mb=256
+      [[ "${avail_mb:-0}" -lt 450 ]] && { err "根分区仅剩 ${avail_mb}MB，请先用主菜单第 14 项清理磁盘后再创建 Swap！"; return 1; }
+      read -rp "请输入期望 Swap 大小 (MB) [当前余量 ${avail_mb}MB，建议 ${suggest_mb}]: " size_mb
+      size_mb="${size_mb:-$suggest_mb}"
       [[ "$size_mb" =~ ^[0-9]+$ && "$size_mb" -ge 128 ]] || { err "请输入 >= 128 的整数"; return 1; }
+      if [[ $((avail_mb - size_mb)) -lt 300 ]]; then
+        err "创建 ${size_mb}MB 后根分区余量将低于 300MB，已阻止以免爆盘！"
+        return 1
+      fi
       if swapon --show 2>/dev/null | grep -q '/swapfile'; then
         swapoff /swapfile || true
       fi
@@ -1866,9 +1876,11 @@ action_manage_swap() {
       else
         dd if=/dev/zero of=/swapfile bs=1M count="$size_mb"
       fi
-      chmod 600 /swapfile
-      mkswap /swapfile
-      swapon /swapfile
+      if [[ $? -ne 0 ]] || ! chmod 600 /swapfile || ! mkswap /swapfile || ! swapon /swapfile; then
+        rm -f /swapfile
+        err "创建 Swap 失败，已清理半截文件。"
+        return 1
+      fi
       inplace_sed '\|/swapfile|d' /etc/fstab
       echo '/swapfile none swap sw 0 0' >> /etc/fstab
       sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
@@ -1935,6 +1947,7 @@ action_cleanup_update() {
   mgr="$(detect_pkg_mgr)"
   echo "  1) 更新系统软件包 + 清理系统垃圾（缓存 & 日志瘦身）"
   echo "  2) 仅清理系统日志与软件缓存（不动软件包版本）"
+  echo "  3) 磁盘爆满急救排查（列出大目录 Top15 + 深度安全瘦身）"
   echo "  0) 返回"
   read -rp "选择: " sub
   case "$sub" in
@@ -1963,6 +1976,27 @@ action_cleanup_update() {
       journalctl --vacuum-size=50M 2>/dev/null || true
       rm -rf /tmp/*.tmp 2>/dev/null || true
       info "✅ 垃圾与日志清理完成。"
+      ;;
+    3)
+      echo ""
+      df -h /
+      echo ""
+      info "根分区空间占用 Top 15 目录："
+      du -xh -d 2 / 2>/dev/null | sort -hr | head -n 15 || true
+      echo ""
+      if ask_yn "是否执行安全深度瘦身（清理包缓存 / apt lists / journal 日志压至 20M / /tmp 安装残留）？" "Y"; then
+        case "$mgr" in
+          apt) apt-get autoremove -y >/dev/null 2>&1 || true; apt-get clean >/dev/null 2>&1 || true; rm -rf /var/lib/apt/lists/* ;;
+          dnf|yum) "$mgr" clean all >/dev/null 2>&1 || true ;;
+          zypper) zypper clean --all >/dev/null 2>&1 || true ;;
+          pacman) pacman -Sc --noconfirm >/dev/null 2>&1 || true ;;
+          apk) rm -rf /var/cache/apk/* ;;
+        esac
+        journalctl --vacuum-size=20M 2>/dev/null || true
+        rm -f /tmp/xui-*.sh /tmp/acme-*.sh /tmp/*.tar.gz 2>/dev/null || true
+        info "✅ 瘦身完成，当前磁盘空间："
+        df -h /
+      fi
       ;;
     *) return 0 ;;
   esac
