@@ -284,7 +284,7 @@ detect_web_proxy_status() {
 print_banner() {
   clear 2>/dev/null || true
   local os kernel arch virt uptime_s cpu_cores load_avg mem_info swap_info disk_info
-  local tz_now pub_ip xui_state xui_ver xray_state ad_state
+  local tz_now pub_ip xui_state xui_ver xray_state singbox_state ad_state
   local p_port s_port inbound_ports bbr_algo cert_file cert_summary
   local db_info web_info fw_info acme_info f2b_info docker_info
 
@@ -322,6 +322,14 @@ print_banner() {
     xray_state="${C_RED}未运行${C_RESET}"
   else
     xray_state="${C_DIM}未安装${C_RESET}"
+  fi
+
+  if systemctl is-active --quiet sing-box 2>/dev/null || pgrep -x "sing-box" >/dev/null 2>&1; then
+    singbox_state="${C_GREEN}运行中${C_RESET}"
+  elif command -v sing-box >/dev/null 2>&1 || systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+    singbox_state="${C_YELLOW}已装未运行${C_RESET}"
+  else
+    singbox_state="${C_DIM}未安装${C_RESET}"
   fi
 
   if [[ ! -x "$XUI_BIN" ]]; then
@@ -408,7 +416,7 @@ print_banner() {
   echo -e " 运行时长 : ${uptime_s}   系统时间: ${tz_now}"
   echo -e " 公网 IP  : ${C_BOLD}${pub_ip}${C_RESET}       BBR 加速: ${bbr_algo}"
   echo -e " 硬件资源 : ${cpu_cores} 核 (${load_avg})  内存: ${mem_info}  Swap: ${swap_info}  磁盘: ${disk_info}"
-  echo -e " 3X-UI    : ${xui_state}   Xray核心: ${xray_state}   去广告: ${ad_state}"
+  echo -e " 3X-UI    : ${xui_state}   Xray核心: ${xray_state}   sing-box: ${singbox_state}   去广告: ${ad_state}"
   echo -e " 端口汇总 : 面板=${p_port:-未设}  订阅=${s_port:-未设}  启用入站=${inbound_ports}"
   echo -e " 证书状态 : ${cert_summary} ${C_DIM}(${cert_file:-无})${C_RESET}"
   echo -e " 数据库   : ${db_info}"
@@ -443,7 +451,7 @@ action_install_xui() {
       rm -f "$tmp_inst"
       echo ""
       info "安装流程结束，正在自动执行面板去广告（屏蔽登录页与页首顶部赞助商广告）..."
-      patch_xui_ads_binary "auto" || warn "自动去广告未完成，稍后可在主菜单 [7 -> 6] 手动重试。"
+      patch_xui_ads_binary "auto" || warn "自动去广告未完成，稍后可在主菜单 [8 -> 6] 手动重试。"
       ;;
     2)
       ensure_pkgs curl socat sqlite3 jq openssl tar gzip ca-certificates ss pgrep
@@ -466,7 +474,80 @@ action_install_xui() {
   esac
 }
 
-# ------------------------- 2. 卸载 3x-ui -------------------------
+# ------------------------- 2. 重启 3x-ui 面板与服务 -------------------------
+# 重启 3x-ui 面板及 Xray 核心并核验端口监听；若宿主机额外安装了 sing-box / nginx / caddy 可按需联查/重启
+action_restart_xui() {
+  echo ""
+  local has_sb=0
+  if command -v sing-box >/dev/null 2>&1 || systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+    has_sb=1
+  fi
+
+  echo "请选择要重启的服务："
+  echo "  1) 重启 3X-UI 面板与 Xray 核心服务 [默认直接回车]"
+  echo "  2) 仅使用官方 x-ui restart 命令重启并输出状态"
+  if [[ "$has_sb" -eq 1 ]]; then
+    echo "  3) 重启独立 sing-box 服务 (systemctl restart sing-box)"
+  fi
+  echo "  4) 重启常见 Web 反代服务 (nginx / caddy)"
+  echo "  0) 返回"
+  read -rp "选择 [默认 1]: " sub
+  sub="${sub:-1}"
+
+  case "$sub" in
+    1|2)
+      [[ -x "$XUI_BIN" ]] || { err "未检测到已安装的 3X-UI"; return 1; }
+      info "正在重启 3X-UI 面板与核心服务..."
+      if [[ "$sub" == "2" ]] && command -v x-ui >/dev/null 2>&1; then
+        x-ui restart || systemctl restart x-ui
+      else
+        systemctl restart x-ui
+      fi
+      sleep 2
+      if systemctl is-active --quiet x-ui 2>/dev/null; then
+        info "✅ x-ui 面板服务运行中"
+      else
+        err "x-ui 启动失败，最近 20 行日志："
+        journalctl -u x-ui -n 20 --no-pager 2>/dev/null || true
+        return 1
+      fi
+      if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
+        info "✅ Xray 核心进程运行中"
+      else
+        warn "暂未检测到 Xray 进程（若刚启动且入站为空属正常；若有启用入站请查看日志）"
+      fi
+      if [[ -f "$XUI_DB" ]] && command -v sqlite3 >/dev/null 2>&1; then
+        while IFS='|' read -r iid iport iproto iremark; do
+          [[ -z "$iid" ]] && continue
+          if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+            info "  ✓ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 监听正常"
+          else
+            warn "  ✗ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 未检测到监听"
+          fi
+        done < <(list_enabled_inbounds)
+      fi
+      ;;
+    3)
+      if [[ "$has_sb" -eq 1 ]]; then
+        systemctl restart sing-box && sleep 1
+        systemctl is-active --quiet sing-box && info "✅ sing-box 服务重启成功并运行中" || err "sing-box 启动失败，请检查 journalctl -u sing-box"
+      fi
+      ;;
+    4)
+      local svc restarted=0
+      for svc in nginx caddy apache2 httpd; do
+        if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 && (systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null); then
+          systemctl restart "$svc" && info "✅ ${svc} 重启完成" || err "${svc} 重启失败"
+          restarted=1
+        fi
+      done
+      [[ "$restarted" -eq 0 ]] && warn "未检测到已启用的 Nginx / Caddy / Apache 服务。"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 3. 卸载 3x-ui -------------------------
 action_uninstall_xui() {
   echo ""
   if [[ ! -x "$XUI_BIN" && ! -f /etc/systemd/system/x-ui.service ]]; then
@@ -493,7 +574,7 @@ action_uninstall_xui() {
   fi
 }
 
-# ------------------------- 3. 查看默认 / 当前面板与节点信息 -------------------------
+# ------------------------- 4. 查看默认 / 当前面板与节点信息 -------------------------
 action_show_panel_info() {
   echo ""
   echo -e "${C_BOLD}--- [3X-UI 运行配置] ---${C_RESET}"
@@ -520,7 +601,7 @@ action_show_panel_info() {
   journalctl -u x-ui -n 20 --no-pager 2>/dev/null || true
 }
 
-# ------------------------- 4. 修复 / 申请受信任 SSL 证书 -------------------------
+# ------------------------- 5. 修复 / 申请受信任 SSL 证书 -------------------------
 ensure_acme_installed() {
   local target_domain="${1:-}" acct_email=""
   if [[ -n "$target_domain" && "$target_domain" == *.* && ! "$target_domain" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -698,11 +779,11 @@ action_fix_domain_cert() {
   fi
 }
 
-# ------------------------- 5. 检查并续签全部证书 -------------------------
+# ------------------------- 6. 检查并续签全部证书 -------------------------
 action_renew_all_certs() {
   echo ""
   if [[ ! -x "$ACME_BIN" ]]; then
-    warn "未检测到 acme.sh，请先通过第 4 项签发过至少一张域名证书。"
+    warn "未检测到 acme.sh，请先通过第 5 项签发过至少一张域名证书。"
     return 0
   fi
   echo -e "${C_BOLD}--- [当前受管 acme.sh 证书列表] ---${C_RESET}"
@@ -719,7 +800,7 @@ action_renew_all_certs() {
   fi
 }
 
-# ------------------------- 6. 在线诊断域名/端口 TLS 证书链 -------------------------
+# ------------------------- 7. 在线诊断域名/端口 TLS 证书链 -------------------------
 action_diagnose_tls() {
   echo ""
   ensure_pkgs openssl || return 1
@@ -752,7 +833,7 @@ action_diagnose_tls() {
 
   echo ""
   if echo "$verify_rc" | grep -q "self-signed\|self signed"; then
-    err "诊断结论：当前是自签名证书！客户端会报错拒绝信任。请运行菜单第 4 项签发正规 CA 证书。"
+    err "诊断结论：当前是自签名证书！客户端会报错拒绝信任。请运行菜单第 5 项签发正规 CA 证书。"
   elif [[ "$depth" -lt 2 ]]; then
     warn "诊断结论：证书链仅含 1 张证书（缺少中间证书）。请确保服务配置使用 fullchain.pem 而不是 cert.pem！"
   elif echo "$verify_rc" | grep -q "^0 "; then
@@ -762,7 +843,7 @@ action_diagnose_tls() {
   fi
 }
 
-# ------------------------- 7. 3X-UI 常见问题一键诊断与修复 -------------------------
+# ------------------------- 8. 3X-UI 常见问题一键诊断与修复 -------------------------
 # 对接真实的 sqlite 数据库、证书与监听端口，集中处理订阅 404 (HWID)、自签证书、
 # 订阅格式自动切换冲突、入站端口未监听及防火墙放行等高频故障。
 helper_backup_xui_db() {
@@ -1225,7 +1306,7 @@ action_common_fixes() {
   esac
 }
 
-# ------------------------- 8. 开放 API 接入总面板 (输出地址与 API 密钥) -------------------------
+# ------------------------- 9. 开放 API 接入总面板 (输出地址与 API 密钥) -------------------------
 # 汇总当前面板连接参数（Scheme/Address/Port/BasePath），通过 x-ui 原生 CLI 签发或轮换
 # 带独立名称和最小权限的 API Token，并支持本机回环鉴权验证与端口放行。
 detect_panel_endpoint_info() {
@@ -1294,13 +1375,13 @@ print_central_panel_card() {
   echo -e "${C_CYAN}================================================================${C_RESET}"
 
   if [[ "$PANEL_SCHEME_VAL" == "http" ]]; then
-    warn "当前面板未开启 HTTPS（总面板走公网直连建议先执行菜单第 4 项签发 SSL 证书）。"
+    warn "当前面板未开启 HTTPS（总面板走公网直连建议先执行菜单第 5 项签发 SSL 证书）。"
   else
     local cert_status
     cert_status="$(inspect_cert_file "$PANEL_CERT_FILE")"
     echo -e " 面板证书状态    : ${cert_status}"
     if echo "$cert_status" | grep -q "自签"; then
-      warn "面板当前是自签证书！若总面板校验 TLS 报错，建议执行菜单第 4 项签发正规证书。"
+      warn "面板当前是自签证书！若总面板校验 TLS 报错，建议执行菜单第 5 项签发正规证书。"
     fi
   fi
 }
@@ -1438,7 +1519,7 @@ action_open_api() {
   esac
 }
 
-# ------------------------- 9. 面板账号重置 & 数据库备份/还原 -------------------------
+# ------------------------- 10. 面板账号重置 & 数据库备份/还原 -------------------------
 action_panel_tools() {
   echo ""
   echo "  1) 修改面板用户名 / 密码 / 关闭两步验证"
@@ -1502,7 +1583,7 @@ action_panel_tools() {
   esac
 }
 
-# ------------------------- 10. 开启 BBR 与网络调优 -------------------------
+# ------------------------- 11. 开启 BBR 与网络调优 -------------------------
 action_enable_bbr() {
   echo ""
   local cur_cc
@@ -1538,7 +1619,7 @@ EOF
   fi
 }
 
-# ------------------------- 11. 虚拟内存 Swap 管理 -------------------------
+# ------------------------- 12. 虚拟内存 Swap 管理 -------------------------
 action_manage_swap() {
   echo ""
   free -h
@@ -1580,7 +1661,7 @@ action_manage_swap() {
   esac
 }
 
-# ------------------------- 12. 端口排查、DNS 与防火墙 -------------------------
+# ------------------------- 13. 端口排查、DNS 与防火墙 -------------------------
 action_network_firewall() {
   echo ""
   echo "  1) 查看当前本机监听端口占用 (ss -tulpn)"
@@ -1617,7 +1698,7 @@ action_network_firewall() {
   esac
 }
 
-# ------------------------- 13. 系统更新与垃圾清理 -------------------------
+# ------------------------- 14. 系统更新与垃圾清理 -------------------------
 action_cleanup_update() {
   echo ""
   local mgr
@@ -1650,7 +1731,7 @@ action_cleanup_update() {
   esac
 }
 
-# ------------------------- 14. Fail2Ban & 系统常用基础工具 -------------------------
+# ------------------------- 15. Fail2Ban & 系统常用基础工具 -------------------------
 action_security_and_tools() {
   echo ""
   echo "  1) 安装并启用 Fail2Ban (保护 SSH 防暴力破解)"
@@ -1729,42 +1810,44 @@ main_menu() {
   while true; do
     print_banner
     echo -e " ${C_BOLD}1.${C_RESET} 安装 3x-ui (原版 / auto-deploy 全自动)"
-    echo -e " ${C_BOLD}2.${C_RESET} 卸载 3x-ui"
+    echo -e " ${C_BOLD}2.${C_RESET} 重启 3x-ui 面板与服务 (重载 Xray / 核验端口)"
+    echo -e " ${C_BOLD}3.${C_RESET} 卸载 3x-ui"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
-    echo -e " ${C_BOLD}3.${C_RESET} 查看面板信息、节点订阅汇总与最新日志"
-    echo -e " ${C_BOLD}4.${C_RESET} 修复 / 签发单域名受信任 SSL 证书 (解决证书无效/自签)"
-    echo -e " ${C_BOLD}5.${C_RESET} 检查并续签全部 acme.sh 证书"
-    echo -e " ${C_BOLD}6.${C_RESET} 在线诊断指定域名/端口 TLS 证书链"
-    echo -e " ${C_BOLD}7.${C_RESET} ${C_YELLOW}3X-UI 常见问题一键诊断与修复 (HWID 404 / 订阅失败 / 拒连 / 自签)${C_RESET}"
-    echo -e " ${C_BOLD}8.${C_RESET} ${C_CYAN}开放 API 接入总面板 (签发 API 密钥 & 输出复制地址)${C_RESET}"
-    echo -e " ${C_BOLD}9.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
+    echo -e " ${C_BOLD}4.${C_RESET} 查看面板信息、节点订阅汇总与最新日志"
+    echo -e " ${C_BOLD}5.${C_RESET} 修复 / 签发单域名受信任 SSL 证书 (解决证书无效/自签)"
+    echo -e " ${C_BOLD}6.${C_RESET} 检查并续签全部 acme.sh 证书"
+    echo -e " ${C_BOLD}7.${C_RESET} 在线诊断指定域名/端口 TLS 证书链"
+    echo -e " ${C_BOLD}8.${C_RESET} ${C_YELLOW}3X-UI 常见问题一键诊断与修复 (HWID 404 / 订阅失败 / 拒连 / 自签 / 去广告)${C_RESET}"
+    echo -e " ${C_BOLD}9.${C_RESET} ${C_CYAN}开放 API 接入总面板 (签发 API 密钥 & 输出复制地址)${C_RESET}"
+    echo -e " ${C_BOLD}10.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
-    echo -e " ${C_BOLD}10.${C_RESET} 开启 TCP BBR + FQ 加速"
-    echo -e " ${C_BOLD}11.${C_RESET} 虚拟内存 Swap 一键管理"
-    echo -e " ${C_BOLD}12.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
-    echo -e " ${C_BOLD}13.${C_RESET} 系统软件包更新与垃圾清理"
-    echo -e " ${C_BOLD}14.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
+    echo -e " ${C_BOLD}11.${C_RESET} 开启 TCP BBR + FQ 加速"
+    echo -e " ${C_BOLD}12.${C_RESET} 虚拟内存 Swap 一键管理"
+    echo -e " ${C_BOLD}13.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
+    echo -e " ${C_BOLD}14.${C_RESET} 系统软件包更新与垃圾清理"
+    echo -e " ${C_BOLD}15.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
     echo -e " ${C_BOLD}0.${C_RESET} 退出脚本"
     echo -e "${C_CYAN}================================================================${C_RESET}"
 
     local choice=""
-    read -rp "请输入功能序号 [0-14]: " choice
+    read -rp "请输入功能序号 [0-15]: " choice
     case "$choice" in
       1) action_install_xui; pause_menu ;;
-      2) action_uninstall_xui; pause_menu ;;
-      3) action_show_panel_info; pause_menu ;;
-      4) action_fix_domain_cert; pause_menu ;;
-      5) action_renew_all_certs; pause_menu ;;
-      6) action_diagnose_tls; pause_menu ;;
-      7) action_common_fixes; pause_menu ;;
-      8) action_open_api; pause_menu ;;
-      9) action_panel_tools; pause_menu ;;
-      10) action_enable_bbr; pause_menu ;;
-      11) action_manage_swap; pause_menu ;;
-      12) action_network_firewall; pause_menu ;;
-      13) action_cleanup_update; pause_menu ;;
-      14) action_security_and_tools; pause_menu ;;
+      2) action_restart_xui; pause_menu ;;
+      3) action_uninstall_xui; pause_menu ;;
+      4) action_show_panel_info; pause_menu ;;
+      5) action_fix_domain_cert; pause_menu ;;
+      6) action_renew_all_certs; pause_menu ;;
+      7) action_diagnose_tls; pause_menu ;;
+      8) action_common_fixes; pause_menu ;;
+      9) action_open_api; pause_menu ;;
+      10) action_panel_tools; pause_menu ;;
+      11) action_enable_bbr; pause_menu ;;
+      12) action_manage_swap; pause_menu ;;
+      13) action_network_firewall; pause_menu ;;
+      14) action_cleanup_update; pause_menu ;;
+      15) action_security_and_tools; pause_menu ;;
       0) echo "已退出。"; exit 0 ;;
       *) warn "无效选项: ${choice}"; sleep 1 ;;
     esac
