@@ -484,7 +484,314 @@ action_diagnose_tls() {
   fi
 }
 
-# ------------------------- 7. 面板账号重置 & 数据库备份/还原 -------------------------
+# ------------------------- 7. 3X-UI 常见问题一键诊断与修复 -------------------------
+# 对接真实的 sqlite 数据库、证书与监听端口，集中处理订阅 404 (HWID)、自签证书、
+# 订阅格式自动切换冲突、入站端口未监听及防火墙放行等高频故障。
+helper_backup_xui_db() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库文件: ${XUI_DB}"; return 1; }
+  local bk="/root/xui-db-auto-$(date +%Y%m%d-%H%M%S).db"
+  cp -f "$XUI_DB" "$bk"
+  chmod 600 "$bk"
+  info "已自动备份数据库至: ${bk}"
+}
+
+# 解析 inbounds 表的启用端口与协议，返回 "id|port|protocol|remark" 列表
+list_enabled_inbounds() {
+  [[ -f "$XUI_DB" ]] || return 1
+  sqlite3 -separator '|' "$XUI_DB" \
+    "SELECT id, port, protocol, COALESCE(remark, '') FROM inbounds WHERE enable=1 ORDER BY id;" 2>/dev/null || true
+}
+
+# 本地回环实测指定 subId 订阅接口（按客户端 UA 请求，检查状态码与 X-Hwid-* 响应头）
+probe_local_subscription() {
+  local sub_id="${1:-}"
+  [[ -n "$sub_id" ]] || return 0
+  local sub_en sub_port sub_path sub_domain target_host headers status_line hwid_hdrs
+  sub_en="$(read_xui_db_setting "subEnable" || true)"
+  sub_port="$(read_xui_db_setting "subPort" || true)"
+  sub_path="$(read_xui_db_setting "subPath" || true)"
+  sub_domain="$(read_xui_db_setting "subDomain" || true)"
+  [[ "$sub_en" == "true" ]] || { warn "  面板订阅服务未开启 (subEnable=${sub_en:-空})"; return 0; }
+  sub_port="${sub_port:-2096}"
+  sub_path="${sub_path:-/sub/}"
+  [[ "$sub_path" == /* ]] || sub_path="/${sub_path}"
+  [[ "$sub_path" == */ ]] || sub_path="${sub_path}/"
+  target_host="${sub_domain:-127.0.0.1}"
+
+  headers="$(curl -k -sS -I --max-time 5 -A "v2rayNG/1.9.0" \
+    --resolve "${target_host}:${sub_port}:127.0.0.1" \
+    "https://${target_host}:${sub_port}${sub_path}${sub_id}" 2>&1 || true)"
+  status_line="$(echo "$headers" | head -n 1 | tr -d '\r')"
+  echo "  本机回环订阅探针 (UA=v2rayNG/1.9.0): ${status_line:-无响应}"
+  hwid_hdrs="$(echo "$headers" | grep -i "^x-hwid" | tr -d '\r' || true)"
+  [[ -n "$hwid_hdrs" ]] && echo "$hwid_hdrs" | sed 's/^/    /'
+}
+
+# 全面只读体检：排查服务进程、证书文件与信任链、监听端口、HWID 限制与订阅设置
+fix_sub_diagnostics() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}，请先安装 3x-ui"; return 1; }
+  ensure_pkgs sqlite3 jq || return 1
+
+  echo ""
+  echo -e "${C_BOLD}=== 1) 服务与 Xray 内核状态 ===${C_RESET}"
+  if systemctl is-active --quiet x-ui 2>/dev/null; then
+    info "x-ui 服务运行中"
+  else
+    err "x-ui 服务未运行！"
+  fi
+  if pgrep -x xray-linux-amd64 >/dev/null 2>&1 || pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1; then
+    info "xray 核心进程存活"
+  else
+    err "未检测到 xray 核心进程！所有代理节点将出现 actively refused（连接被拒）。"
+  fi
+
+  echo ""
+  echo -e "${C_BOLD}=== 2) 证书文件与自签检查 ===${C_RESET}"
+  local k f
+  for k in webCertFile webKeyFile subCertFile subKeyFile; do
+    f="$(read_xui_db_setting "$k" || true)"
+    if [[ -z "$f" ]]; then
+      warn "  ${k}: 未配置"
+    elif [[ ! -s "$f" ]]; then
+      err "  ${k}: 指向文件不存在或为空 -> ${f} (会导致服务启动失败！)"
+    elif [[ "$k" == *CertFile ]]; then
+      echo -e "  ${k}: ${f}  ->  $(inspect_cert_file "$f")"
+    else
+      info "  ${k}: ${f} (文件存在)"
+    fi
+  done
+
+  echo ""
+  echo -e "${C_BOLD}=== 3) 入站端口实际监听检查 ===${C_RESET}"
+  local p_port s_port
+  p_port="$(read_xui_setting "port" || true)"
+  s_port="$(read_xui_db_setting "subPort" || true)"
+  for p in "${p_port:-}" "${s_port:-}"; do
+    [[ -z "$p" ]] && continue
+    if ss -tln 2>/dev/null | grep -qE "[:.]${p}\b"; then
+      info "  TCP ${p} (面板/订阅) 监听正常"
+    else
+      err "  TCP ${p} 未监听！"
+    fi
+  done
+  while IFS='|' read -r iid iport iproto iremark; do
+    [[ -z "$iid" ]] && continue
+    if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+      info "  入站 #${iid} [${iproto}] ${iremark:-无备注} 端口 ${iport} 监听正常"
+    else
+      err "  入站 #${iid} [${iproto}] ${iremark:-无备注} 端口 ${iport} 未监听！(客户端将报 connection refused)"
+    fi
+  done < <(list_enabled_inbounds)
+
+  echo ""
+  echo -e "${C_BOLD}=== 4) 订阅异常原因检查 (HWID 限制 / 自动格式识别) ===${C_RESET}"
+  local has_clients_tbl hwid_cnt=0 banned_cnt=0 sample_sub=""
+  has_clients_tbl="$(sqlite3 "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='clients';" 2>/dev/null || true)"
+  if [[ -n "$has_clients_tbl" ]]; then
+    hwid_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM clients WHERE limit_hwid > 0;" 2>/dev/null || echo 0)"
+    if [[ "$hwid_cnt" -gt 0 ]]; then
+      err "  发现 ${hwid_cnt} 条客户端记录开启了 HWID 限制 (limit_hwid > 0)！"
+      warn "  原因说明：v2rayN / v2rayNG 不发 X-HWID 请求头，服务端会直接返回 404 (X-Hwid-Not-Supported) 导致不认订阅！"
+      sqlite3 -separator ' | ' "$XUI_DB" "SELECT email, sub_id, limit_hwid FROM clients WHERE limit_hwid > 0 LIMIT 10;" 2>/dev/null | sed 's/^/    /'
+    else
+      info "  HWID 限制检查：全部客户端 limit_hwid=0，无拦截"
+    fi
+    sample_sub="$(sqlite3 "$XUI_DB" "SELECT sub_id FROM clients WHERE enable=1 AND sub_id!='' LIMIT 1;" 2>/dev/null || true)"
+  fi
+
+  local has_hwids_tbl
+  has_hwids_tbl="$(sqlite3 "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='client_hwids';" 2>/dev/null || true)"
+  if [[ -n "$has_hwids_tbl" ]]; then
+    banned_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM client_hwids WHERE blocked=1;" 2>/dev/null || echo 0)"
+    [[ "$banned_cnt" -gt 0 ]] && warn "  发现 ${banned_cnt} 条被封禁设备记录 (client_hwids.blocked=1)"
+  fi
+
+  local sub_enc json_auto clash_auto
+  sub_enc="$(read_xui_db_setting "subEncrypt" || true)"
+  json_auto="$(read_xui_db_setting "subJsonAutoDetect" || true)"
+  clash_auto="$(read_xui_db_setting "subClashAutoDetect" || true)"
+  echo "  subEncrypt=${sub_enc:-默认(true)}  subJsonAutoDetect=${json_auto:-false}  subClashAutoDetect=${clash_auto:-false}"
+  [[ "$json_auto" == "true" ]] && warn "  提示：subJsonAutoDetect=true 若配置了 UA 正则，可能使部分客户端收到 JSON 而非 Base64。"
+  [[ -n "$sample_sub" ]] && probe_local_subscription "$sample_sub"
+}
+
+# 一键解除 HWID 限制（同步清理 clients 表与 inbounds.settings JSON）
+fix_hwid_limit_zero() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}"; return 1; }
+  ensure_pkgs sqlite3 jq || return 1
+
+  local has_clients_tbl
+  has_clients_tbl="$(sqlite3 "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='clients';" 2>/dev/null || true)"
+  [[ -n "$has_clients_tbl" ]] || { warn "当前数据库不含 clients 表，可能为旧版 3x-ui，无需清理 HWID。"; return 0; }
+
+  echo ""
+  echo "当前开启了 HWID 限制 (limit_hwid > 0) 的客户端："
+  local list_out
+  list_out="$(sqlite3 -separator ' | ' "$XUI_DB" "SELECT email, sub_id, limit_hwid FROM clients WHERE limit_hwid > 0;" 2>/dev/null || true)"
+  if [[ -z "$list_out" ]]; then
+    info "没有发现 limit_hwid > 0 的记录。"
+  else
+    echo "$list_out" | sed 's/^/  /'
+  fi
+
+  echo ""
+  echo "  1) 一键将全部客户端的 HWID 限制归零 (推荐，兼容 v2rayN / v2rayNG)"
+  echo "  2) 仅将指定 subId (订阅后缀) 的 HWID 限制归零"
+  echo "  0) 返回"
+  read -rp "选择: " hchoice
+  local target_sub=""
+  case "$hchoice" in
+    1) ;;
+    2)
+      read -rp "请输入要解除限制的 subId (例如 fs4kdmmvu972hocu): " target_sub
+      target_sub="$(echo "$target_sub" | tr -d ' \r\n')"
+      [[ -n "$target_sub" ]] || { err "subId 不能为空"; return 1; }
+      ;;
+    *) return 0 ;;
+  esac
+
+  helper_backup_xui_db || return 1
+  systemctl stop x-ui 2>/dev/null || true
+
+  if [[ -n "$target_sub" ]]; then
+    local esc_sub="${target_sub//\'/\'\'}"
+    sqlite3 "$XUI_DB" "UPDATE clients SET limit_hwid = 0 WHERE sub_id = '${esc_sub}';"
+  else
+    sqlite3 "$XUI_DB" "UPDATE clients SET limit_hwid = 0 WHERE limit_hwid != 0;"
+  fi
+
+  # 同步清理 inbounds.settings JSON 中冗余的 limitHwid 字段，防止 SyncInbound 时覆写回库
+  local row_id row_settings new_settings esc_json
+  while IFS='|' read -r row_id row_settings; do
+    [[ -z "$row_id" || -z "$row_settings" ]] && continue
+    echo "$row_settings" | jq -e '.clients' >/dev/null 2>&1 || continue
+    if [[ -n "$target_sub" ]]; then
+      new_settings="$(echo "$row_settings" | jq -c --arg sid "$target_sub" '
+        .clients |= map(if (.subId // "") == $sid then (if has("limitHwid") then .limitHwid = 0 else . end) else . end)
+      ' 2>/dev/null || true)"
+    else
+      new_settings="$(echo "$row_settings" | jq -c '
+        .clients |= map(if has("limitHwid") then .limitHwid = 0 else . end)
+      ' 2>/dev/null || true)"
+    fi
+    if [[ -n "$new_settings" && "$new_settings" != "$row_settings" ]]; then
+      esc_json="${new_settings//\'/\'\'}"
+      sqlite3 "$XUI_DB" "UPDATE inbounds SET settings='${esc_json}' WHERE id=${row_id};"
+    fi
+  done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id, settings FROM inbounds WHERE settings LIKE '%limitHwid%';" 2>/dev/null || true)
+
+  local has_hwids_tbl banned_cnt=0
+  has_hwids_tbl="$(sqlite3 "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='client_hwids';" 2>/dev/null || true)"
+  if [[ -n "$has_hwids_tbl" ]]; then
+    banned_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM client_hwids;" 2>/dev/null || echo 0)"
+    if [[ "$banned_cnt" -gt 0 ]] && ask_yn "检测到 ${banned_cnt} 条已登记/封禁的 HWID 设备记录，是否一并清空？" "Y"; then
+      if [[ -n "$target_sub" ]]; then
+        local esc_sub2="${target_sub//\'/\'\'}"
+        sqlite3 "$XUI_DB" "DELETE FROM client_hwids WHERE sub_id = '${esc_sub2}';"
+      else
+        sqlite3 "$XUI_DB" "DELETE FROM client_hwids;"
+      fi
+    fi
+  fi
+
+  systemctl start x-ui
+  sleep 2
+  info "✅ HWID 限制已归零并重启 x-ui！"
+  local probe_id="${target_sub}"
+  [[ -z "$probe_id" ]] && probe_id="$(sqlite3 "$XUI_DB" "SELECT sub_id FROM clients WHERE enable=1 AND sub_id!='' LIMIT 1;" 2>/dev/null || true)"
+  [[ -n "$probe_id" ]] && probe_local_subscription "$probe_id"
+}
+
+# 恢复标准 Base64 订阅返回（防止误开 UA 自动识别导致 v2rayN/v2rayNG 不认）
+fix_sub_standard_format() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}"; return 1; }
+  ensure_pkgs sqlite3 || return 1
+  helper_backup_xui_db || return 1
+  upsert_xui_db_setting "subEnable" "true"
+  upsert_xui_db_setting "subEncrypt" "true"
+  upsert_xui_db_setting "subJsonAutoDetect" "false"
+  upsert_xui_db_setting "subClashAutoDetect" "false"
+  systemctl restart x-ui
+  sleep 2
+  info "✅ 已启用标准订阅 (subEnable=true, subEncrypt=true) 并关闭 UA 自动劫持，已重启 x-ui。"
+}
+
+# 一键放行所有已启用入站端口 + 面板/订阅端口，并重启 x-ui 检查监听
+fix_ports_and_restart() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}"; return 1; }
+  ensure_pkgs sqlite3 || return 1
+
+  local ports=() p_port s_port
+  p_port="$(read_xui_setting "port" || true)"
+  s_port="$(read_xui_db_setting "subPort" || true)"
+  [[ -n "$p_port" ]] && ports+=("${p_port}/tcp")
+  [[ -n "$s_port" ]] && ports+=("${s_port}/tcp")
+
+  while IFS='|' read -r iid iport iproto _; do
+    [[ -z "$iid" || -z "$iport" ]] && continue
+    if [[ "$iproto" == "hysteria2" || "$iproto" == "tuic" || "$iproto" == "wireguard" ]]; then
+      ports+=("${iport}/udp")
+    else
+      ports+=("${iport}/tcp")
+      ports+=("${iport}/udp")
+    fi
+  done < <(list_enabled_inbounds)
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    for spec in "${ports[@]}"; do
+      ufw allow "$spec" >/dev/null 2>&1 || true
+    done
+    info "UFW 已放行端口: ${ports[*]}"
+  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    for spec in "${ports[@]}"; do
+      firewall-cmd --permanent --add-port="$spec" >/dev/null 2>&1 || true
+    done
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    info "firewalld 已放行端口: ${ports[*]}"
+  else
+    warn "未启用 UFW / firewalld（如果节点仍拒连，请检查云厂商网页控制台安全组是否放行上述端口）"
+  fi
+
+  info "正在重启 x-ui 服务并核对端口监听..."
+  systemctl restart x-ui
+  sleep 3
+  if ! systemctl is-active --quiet x-ui; then
+    err "x-ui 启动失败！以下为最近 25 行错误日志："
+    journalctl -u x-ui -n 25 --no-pager 2>/dev/null || true
+    return 1
+  fi
+
+  while IFS='|' read -r iid iport iproto iremark; do
+    [[ -z "$iid" ]] && continue
+    if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+      info "  ✓ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 监听正常"
+    else
+      err "  ✗ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 仍未监听！请查看 x-ui 日志排查配置冲突"
+    fi
+  done < <(list_enabled_inbounds)
+}
+
+action_common_fixes() {
+  echo ""
+  echo -e "${C_BOLD}3X-UI 常见问题一键诊断与修复：${C_RESET}"
+  echo "  1) 一键全面体检 (服务/Xray/证书/端口监听/HWID 拦截/本机订阅实测)"
+  echo "  2) 修复 v2rayN / v2rayNG 不认订阅 & 404 (清空 HWID 设备限制归零)"
+  echo "  3) 修复 2096 订阅页与面板自签证书无效 (签发正规 CA 证书)"
+  echo "  4) 恢复标准 Base64 订阅返回 (关闭 UA 自动识别 JSON/Clash 冲突)"
+  echo "  5) 修复节点端口拒连 / 未监听 (放行所有入站端口并重启 x-ui 核验)"
+  echo "  0) 返回"
+  read -rp "选择 [0-5]: " sub
+  case "$sub" in
+    1) fix_sub_diagnostics ;;
+    2) fix_hwid_limit_zero ;;
+    3) action_fix_domain_cert ;;
+    4) fix_sub_standard_format ;;
+    5) fix_ports_and_restart ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 8. 面板账号重置 & 数据库备份/还原 -------------------------
 action_panel_tools() {
   echo ""
   echo "  1) 修改面板用户名 / 密码 / 关闭两步验证"
@@ -534,7 +841,7 @@ action_panel_tools() {
   esac
 }
 
-# ------------------------- 8. 开启 BBR 与网络调优 -------------------------
+# ------------------------- 9. 开启 BBR 与网络调优 -------------------------
 action_enable_bbr() {
   echo ""
   local cur_cc
@@ -570,7 +877,7 @@ EOF
   fi
 }
 
-# ------------------------- 9. 虚拟内存 Swap 管理 -------------------------
+# ------------------------- 10. 虚拟内存 Swap 管理 -------------------------
 action_manage_swap() {
   echo ""
   free -h
@@ -612,7 +919,7 @@ action_manage_swap() {
   esac
 }
 
-# ------------------------- 10. 端口排查、DNS 与防火墙 -------------------------
+# ------------------------- 11. 端口排查、DNS 与防火墙 -------------------------
 action_network_firewall() {
   echo ""
   echo "  1) 查看当前本机监听端口占用 (ss -tulpn)"
@@ -649,7 +956,7 @@ action_network_firewall() {
   esac
 }
 
-# ------------------------- 11. 系统更新与垃圾清理 -------------------------
+# ------------------------- 12. 系统更新与垃圾清理 -------------------------
 action_cleanup_update() {
   echo ""
   local mgr
@@ -682,7 +989,7 @@ action_cleanup_update() {
   esac
 }
 
-# ------------------------- 12. Fail2Ban & 系统常用基础工具 -------------------------
+# ------------------------- 13. Fail2Ban & 系统常用基础工具 -------------------------
 action_security_and_tools() {
   echo ""
   echo "  1) 安装并启用 Fail2Ban (保护 SSH 防暴力破解)"
@@ -766,19 +1073,20 @@ main_menu() {
     echo -e " ${C_BOLD}4.${C_RESET} 修复 / 签发单域名受信任 SSL 证书 (解决证书无效/自签)"
     echo -e " ${C_BOLD}5.${C_RESET} 检查并续签全部 acme.sh 证书"
     echo -e " ${C_BOLD}6.${C_RESET} 在线诊断指定域名/端口 TLS 证书链"
-    echo -e " ${C_BOLD}7.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
+    echo -e " ${C_BOLD}7.${C_RESET} ${C_YELLOW}3X-UI 常见问题一键诊断与修复 (HWID 404 / 订阅失败 / 拒连 / 自签)${C_RESET}"
+    echo -e " ${C_BOLD}8.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
-    echo -e " ${C_BOLD}8.${C_RESET} 开启 TCP BBR + FQ 加速"
-    echo -e " ${C_BOLD}9.${C_RESET} 虚拟内存 Swap 一键管理"
-    echo -e " ${C_BOLD}10.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
-    echo -e " ${C_BOLD}11.${C_RESET} 系统软件包更新与垃圾清理"
-    echo -e " ${C_BOLD}12.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
+    echo -e " ${C_BOLD}9.${C_RESET} 开启 TCP BBR + FQ 加速"
+    echo -e " ${C_BOLD}10.${C_RESET} 虚拟内存 Swap 一键管理"
+    echo -e " ${C_BOLD}11.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
+    echo -e " ${C_BOLD}12.${C_RESET} 系统软件包更新与垃圾清理"
+    echo -e " ${C_BOLD}13.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
     echo -e " ${C_BOLD}0.${C_RESET} 退出脚本"
     echo -e "${C_CYAN}================================================================${C_RESET}"
 
     local choice=""
-    read -rp "请输入功能序号 [0-12]: " choice
+    read -rp "请输入功能序号 [0-13]: " choice
     case "$choice" in
       1) action_install_xui; pause_menu ;;
       2) action_uninstall_xui; pause_menu ;;
@@ -786,12 +1094,13 @@ main_menu() {
       4) action_fix_domain_cert; pause_menu ;;
       5) action_renew_all_certs; pause_menu ;;
       6) action_diagnose_tls; pause_menu ;;
-      7) action_panel_tools; pause_menu ;;
-      8) action_enable_bbr; pause_menu ;;
-      9) action_manage_swap; pause_menu ;;
-      10) action_network_firewall; pause_menu ;;
-      11) action_cleanup_update; pause_menu ;;
-      12) action_security_and_tools; pause_menu ;;
+      7) action_common_fixes; pause_menu ;;
+      8) action_panel_tools; pause_menu ;;
+      9) action_enable_bbr; pause_menu ;;
+      10) action_manage_swap; pause_menu ;;
+      11) action_network_firewall; pause_menu ;;
+      12) action_cleanup_update; pause_menu ;;
+      13) action_security_and_tools; pause_menu ;;
       0) echo "已退出。"; exit 0 ;;
       *) warn "无效选项: ${choice}"; sleep 1 ;;
     esac
