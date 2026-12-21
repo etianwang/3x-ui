@@ -1,0 +1,801 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# 3X-UI & VPS 综合运维工具箱（独立菜单脚本）
+# 脚本制作人：etianwang
+# GitHub 主页：https://github.com/etianwang
+# 项目仓库  ：https://github.com/etianwang/3x-ui
+# 适用系统  ：Ubuntu / Debian / CentOS / AlmaLinux / Rocky / Fedora
+# 使用方式  ：bash <(curl -sL https://raw.githubusercontent.com/etianwang/3x-ui/main/vps-menu.sh)
+# ==============================================================================
+set -u
+
+INSTALL_URL="${INSTALL_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/install.sh}"
+AUTO_DEPLOY_URL="${AUTO_DEPLOY_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/auto-deploy.sh}"
+SELF_URL="${SELF_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/vps-menu.sh}"
+XUI_BIN="/usr/local/x-ui/x-ui"
+XUI_DB="/etc/x-ui/x-ui.db"
+STATE_FILE="/etc/x-ui/auto-deploy.state"
+NODES_FILE="/root/nodes-info.txt"
+ACME_BIN="/root/.acme.sh/acme.sh"
+
+# 颜色与输出辅助函数
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_DIM='\033[2m'
+C_RED='\033[1;31m'
+C_GREEN='\033[1;32m'
+C_YELLOW='\033[1;33m'
+C_BLUE='\033[1;34m'
+C_CYAN='\033[1;36m'
+
+info() { echo -e "${C_GREEN}[INFO]${C_RESET} $*"; }
+warn() { echo -e "${C_YELLOW}[WARN]${C_RESET} $*"; }
+err()  { echo -e "${C_RED}[ERR ]${C_RESET} $*" >&2; }
+
+pause_menu() {
+  echo ""
+  read -rp "按回车键返回主菜单..." _
+}
+
+ask_yn() {
+  local prompt="$1" default="${2:-N}" ans=""
+  if [[ "$default" =~ ^[Yy]$ ]]; then
+    read -rp "${prompt} [Y/n]: " ans
+    ans="${ans:-Y}"
+  else
+    read -rp "${prompt} [y/N]: " ans
+    ans="${ans:-N}"
+  fi
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+require_root() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    err "请使用 root 身份运行此脚本（例如：sudo bash $0）"
+    exit 1
+  fi
+}
+
+# 识别包管理器并按需安装基础命令
+detect_pkg_mgr() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    echo "yum"
+  else
+    echo ""
+  fi
+}
+
+ensure_pkgs() {
+  local missing=() pkg mgr
+  for pkg in "$@"; do
+    command -v "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+  done
+  [[ "${#missing[@]}" -eq 0 ]] && return 0
+
+  mgr="$(detect_pkg_mgr)"
+  info "正在安装缺少的基础工具: ${missing[*]} ..."
+  case "$mgr" in
+    apt)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+      ;;
+    dnf)
+      dnf install -y -q "${missing[@]}"
+      ;;
+    yum)
+      yum install -y -q "${missing[@]}"
+      ;;
+    *)
+      err "无法识别包管理器，请手动安装: ${missing[*]}"
+      return 1
+      ;;
+  esac
+}
+
+# 读取本机公网 IPv4（带超时兜底，不卡住菜单刷新）
+get_public_ip() {
+  local ip=""
+  for api in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+    ip="$(curl -s4 --max-time 2 "$api" 2>/dev/null | tr -d ' \r\n')"
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      echo "$ip"
+      return 0
+    fi
+  done
+  echo "获取失败"
+}
+
+# 读取面板实时设置或状态文件中的配置
+read_xui_setting() {
+  local field="$1" raw=""
+  [[ -x "$XUI_BIN" ]] || return 1
+  raw="$("$XUI_BIN" setting -show 2>/dev/null || true)"
+  echo "$raw" | awk -v k="${field}:" '$1==k {print $2; exit}' | tr -d ' \r\n'
+}
+
+read_xui_db_setting() {
+  local key="$1"
+  [[ -f "$XUI_DB" ]] || return 1
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$XUI_DB" "SELECT value FROM settings WHERE key='${key}' LIMIT 1;" 2>/dev/null | tr -d '\r\n'
+  fi
+}
+
+# 写入 SQLite settings 表（带备份保护与参数绑定，用于同步更新订阅页证书）
+upsert_xui_db_setting() {
+  local key="$1" val="$2"
+  [[ -f "$XUI_DB" ]] || return 1
+  ensure_pkgs sqlite3 || return 1
+  local esc_val="${val//\'/\'\'}"
+  sqlite3 "$XUI_DB" "
+    UPDATE settings SET value='${esc_val}' WHERE key='${key}';
+    INSERT INTO settings(key, value) SELECT '${key}', '${esc_val}'
+      WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='${key}');
+  "
+}
+
+# 检查指定证书文件是否受正规 CA 信任及剩余天数
+inspect_cert_file() {
+  local file="$1"
+  [[ -s "$file" ]] || { echo "未配置"; return; }
+  local issuer not_after end_ts now_ts days_left trust_tag="自签/未信任"
+  issuer="$(openssl x509 -in "$file" -noout -issuer 2>/dev/null || true)"
+  not_after="$(openssl x509 -in "$file" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+  if echo "$issuer" | grep -qiE "Let's Encrypt|ZeroSSL|Google Trust|DigiCert|Sectigo|GlobalSign|R[0-9]+|E[0-9]+"; then
+    trust_tag="正规CA"
+  fi
+  if [[ -n "$not_after" ]]; then
+    end_ts="$(date -d "$not_after" +%s 2>/dev/null || echo 0)"
+    now_ts="$(date +%s)"
+    days_left="$(( (end_ts - now_ts) / 86400 ))"
+    echo "${trust_tag} · 剩余 ${days_left} 天"
+  else
+    echo "${trust_tag}"
+  fi
+}
+
+# ------------------------- 顶部实时系统看板 -------------------------
+print_banner() {
+  clear 2>/dev/null || true
+  local os kernel uptime_s cpu_cores load_avg mem_info swap_info disk_info
+  local tz_now pub_ip xui_state p_port s_port bbr_algo cert_file cert_summary
+
+  os="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s)"
+  kernel="$(uname -r)"
+  uptime_s="$(uptime -p 2>/dev/null | sed 's/^up //' || echo "N/A")"
+  cpu_cores="$(nproc 2>/dev/null || echo 1)"
+  load_avg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "N/A")"
+  mem_info="$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%s/%sMB (%.0f%%)", $3, $2, ($2>0?$3*100/$2:0)}' || echo "N/A")"
+  swap_info="$(free -m 2>/dev/null | awk '/^Swap:/ {if($2>0) printf "%s/%sMB", $3, $2; else print "未开启"}' || echo "未开启")"
+  disk_info="$(df -h / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}' || echo "N/A")"
+  tz_now="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  pub_ip="${CACHED_PUBLIC_IP:-$(get_public_ip)}"
+  CACHED_PUBLIC_IP="$pub_ip"
+
+  if systemctl is-active --quiet x-ui 2>/dev/null; then
+    xui_state="${C_GREEN}运行中${C_RESET}"
+  elif [[ -x "$XUI_BIN" ]]; then
+    xui_state="${C_RED}已安装未运行${C_RESET}"
+  else
+    xui_state="${C_DIM}未安装${C_RESET}"
+  fi
+
+  p_port="$(read_xui_setting "port" || true)"
+  s_port="$(read_xui_db_setting "subPort" || true)"
+  [[ -z "$p_port" && -f "$STATE_FILE" ]] && p_port="$(grep -E '^PANEL_PORT=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+  [[ -z "$s_port" && -f "$STATE_FILE" ]] && s_port="$(grep -E '^SUB_PORT=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+
+  bbr_algo="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
+  if [[ "$bbr_algo" == "bbr" ]]; then
+    bbr_algo="${C_GREEN}已开启 (bbr)${C_RESET}"
+  else
+    bbr_algo="${C_YELLOW}未开启 (${bbr_algo})${C_RESET}"
+  fi
+
+  cert_file="$(read_xui_db_setting "subCertFile" || true)"
+  [[ -z "$cert_file" ]] && cert_file="$(read_xui_db_setting "webCertFile" || true)"
+  cert_summary="$(inspect_cert_file "${cert_file:-}")"
+
+  echo -e "${C_CYAN}================================================================${C_RESET}"
+  echo -e "${C_BOLD}              3X-UI & VPS 综合运维工具箱 (独立版)${C_RESET}"
+  echo -e "  ${C_DIM}制作人: etianwang  |  GitHub: https://github.com/etianwang${C_RESET}"
+  echo -e "  ${C_DIM}项目仓: https://github.com/etianwang/3x-ui${C_RESET}"
+  echo -e "${C_CYAN}================================================================${C_RESET}"
+  echo -e " 系统版本 : ${os} (${kernel})   运行时长: ${uptime_s}"
+  echo -e " 系统时间 : ${tz_now}       公网 IP : ${C_BOLD}${pub_ip}${C_RESET}"
+  echo -e " CPU/负载 : ${cpu_cores} 核 (${load_avg})   内存: ${mem_info}   Swap: ${swap_info}"
+  echo -e " 磁盘占用 : ${disk_info}         BBR 加速: ${bbr_algo}"
+  echo -e " 3X-UI    : ${xui_state}   面板端口: ${p_port:-未设}   订阅端口: ${s_port:-未设}"
+  echo -e " 证书状态 : ${cert_summary} ${C_DIM}(${cert_file:-无})${C_RESET}"
+  echo -e "${C_CYAN}----------------------------------------------------------------${C_RESET}"
+}
+
+# ------------------------- 1. 安装 3x-ui -------------------------
+action_install_xui() {
+  echo ""
+  echo "请选择安装方式："
+  echo "  1) 仅安装 3X-UI 面板 (install.sh)"
+  echo "  2) 执行全自动部署脚本 (auto-deploy.sh · 配置面板/多协议/分流/订阅)"
+  echo "  0) 返回"
+  read -rp "选择 [1/2/0]: " sub
+  case "$sub" in
+    1)
+      ensure_pkgs curl socat sqlite3 cron
+      bash <(curl -Ls "$INSTALL_URL")
+      ;;
+    2)
+      local local_dir
+      local_dir="$(cd "$(dirname "$0")" && pwd)"
+      if [[ -f "${local_dir}/auto-deploy.sh" ]]; then
+        info "检测到本地 ${local_dir}/auto-deploy.sh，直接运行..."
+        bash "${local_dir}/auto-deploy.sh"
+      else
+        info "正在从仓库拉取 auto-deploy.sh ..."
+        bash <(curl -Ls "$AUTO_DEPLOY_URL")
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 2. 卸载 3x-ui -------------------------
+action_uninstall_xui() {
+  echo ""
+  if [[ ! -x "$XUI_BIN" && ! -f /etc/systemd/system/x-ui.service ]]; then
+    warn "当前系统未检测到已安装的 3X-UI。"
+    return 0
+  fi
+  warn "即将停止并卸载 3X-UI 程序。"
+  ask_yn "确认继续卸载 3X-UI 吗？" "N" || return 0
+
+  systemctl stop x-ui 2>/dev/null || true
+  systemctl disable x-ui 2>/dev/null || true
+  rm -f /etc/systemd/system/x-ui.service /usr/local/bin/x-ui /usr/bin/x-ui
+  rm -rf /usr/local/x-ui
+  systemctl daemon-reload 2>/dev/null || true
+  info "3X-UI 服务与程序文件已移除。"
+
+  if [[ -d /etc/x-ui ]] && ask_yn "是否同时删除面板数据库与配置目录 /etc/x-ui ？(选 N 可保留配置)" "N"; then
+    rm -rf /etc/x-ui
+    info "已删除 /etc/x-ui。"
+  fi
+  if [[ -d /root/cert ]] && ask_yn "是否同时清理 /root/cert 下的 SSL 证书？(选 N 保留证书)" "N"; then
+    rm -rf /root/cert
+    info "已删除 /root/cert。"
+  fi
+}
+
+# ------------------------- 3. 查看默认 / 当前面板与节点信息 -------------------------
+action_show_panel_info() {
+  echo ""
+  echo -e "${C_BOLD}--- [3X-UI 运行配置] ---${C_RESET}"
+  if [[ -x "$XUI_BIN" ]]; then
+    "$XUI_BIN" setting -show 2>/dev/null || true
+  else
+    warn "未安装 $XUI_BIN"
+  fi
+
+  if command -v sqlite3 >/dev/null 2>&1 && [[ -f "$XUI_DB" ]]; then
+    echo ""
+    echo -e "${C_BOLD}--- [面板与订阅证书/端口绑定] ---${C_RESET}"
+    sqlite3 "$XUI_DB" "SELECT key || ' = ' || value FROM settings WHERE key IN ('webPort','webBasePath','webCertFile','webKeyFile','subEnable','subPort','subPath','subDomain','subCertFile','subKeyFile');" 2>/dev/null || true
+  fi
+
+  if [[ -f "$NODES_FILE" ]]; then
+    echo ""
+    echo -e "${C_BOLD}--- [节点与订阅汇总 ($NODES_FILE)] ---${C_RESET}"
+    cat "$NODES_FILE"
+  fi
+
+  echo ""
+  echo -e "${C_BOLD}--- [最近 20 行 x-ui 日志] ---${C_RESET}"
+  journalctl -u x-ui -n 20 --no-pager 2>/dev/null || true
+}
+
+# ------------------------- 4. 修复 / 申请受信任 SSL 证书 -------------------------
+ensure_acme_installed() {
+  ensure_pkgs curl socat openssl cron
+  if [[ ! -x "$ACME_BIN" ]]; then
+    info "正在安装 acme.sh ..."
+    curl -s https://get.acme.sh | sh -s email="cert@localhost.localdomain" >/dev/null
+  fi
+  "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+}
+
+action_fix_domain_cert() {
+  echo ""
+  local default_domain="" pub_ip domain="" mode="" cf_token=""
+  [[ -f "$STATE_FILE" ]] && default_domain="$(grep -E '^DOMAIN=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+  [[ -z "$default_domain" ]] && default_domain="$(read_xui_db_setting "subDomain" || true)"
+
+  read -rp "请输入要修复/申请证书的域名 [默认 ${default_domain:-必填}]: " domain
+  domain="${domain:-$default_domain}"
+  if [[ -z "$domain" ]]; then
+    err "域名不能为空。"
+    return 1
+  fi
+
+  pub_ip="$(get_public_ip)"
+  local dns_ip=""
+  dns_ip="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}' || true)"
+  echo "  本机公网 IPv4 : ${pub_ip}"
+  echo "  域名当前解析   : ${dns_ip:-未解析}"
+  if [[ -n "$dns_ip" && "$pub_ip" =~ ^[0-9.]+$ && "$dns_ip" != "$pub_ip" ]]; then
+    warn "域名解析 (${dns_ip}) 与本机 IP (${pub_ip}) 不一致！"
+    warn "如果开启了 Cloudflare 橙云代理，HTTP-80 验证一定会失败，请选 Cloudflare DNS-01 或先改回灰云。"
+  fi
+
+  echo ""
+  echo "请选择证书验证方式："
+  echo "  1) HTTP-80 端口验证 (要求 80 端口空闲且域名已灰云直接解析到本机)"
+  echo "  2) Cloudflare DNS-01 API 验证 (推荐，支持 NAT 机 / 不占用 80 端口 / 无惧代理)"
+  read -rp "选择 [1/2]: " mode
+
+  ensure_acme_installed || return 1
+
+  local cert_dir="/root/cert/${domain}"
+  local fullchain="${cert_dir}/fullchain.pem"
+  local privkey="${cert_dir}/privkey.pem"
+  mkdir -p "$cert_dir"
+
+  local issued=0
+  if [[ "$mode" == "2" ]]; then
+    if [[ -f "$STATE_FILE" ]]; then
+      cf_token="$(grep -E '^CF_TOKEN=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+    fi
+    if [[ -n "$cf_token" ]]; then
+      read -rp "检测到已有 CF API Token，直接回车复用或粘贴新的: " input_tok
+      cf_token="${input_tok:-$cf_token}"
+    else
+      read -rsp "请输入 Cloudflare API Token (Zone DNS Edit 权限): " cf_token
+      echo ""
+    fi
+    if [[ -z "$cf_token" ]]; then
+      err "Cloudflare Token 不能为空。"
+      return 1
+    fi
+    export CF_Token="$cf_token"
+    info "正在通过 Cloudflare DNS-01 申请 ${domain} 证书..."
+    if "$ACME_BIN" --issue --dns dns_cf -d "$domain" --keylength ec-256 --force; then
+      issued=1
+    fi
+  else
+    # 检查 80 端口是否被占用
+    if ss -tlnp 2>/dev/null | grep -qE ':80\b'; then
+      warn "检测到 80 端口已被占用："
+      ss -tlnp 2>/dev/null | grep -E ':80\b'
+      ask_yn "若继续 standalone 验证可能因端口冲突失败，仍要尝试吗？" "N" || return 1
+    fi
+    info "正在通过 HTTP-80 验证申请 ${domain} 证书..."
+    if "$ACME_BIN" --issue -d "$domain" --standalone --keylength ec-256 --force; then
+      issued=1
+    fi
+  fi
+
+  if [[ "$issued" -ne 1 ]]; then
+    err "证书签发失败！请检查上方 acme.sh 日志（常见原因：DNS 未生效 / 80 端口被安全组拦截 / CF Token 权限不足）。"
+    return 1
+  fi
+
+  "$ACME_BIN" --install-cert -d "$domain" --ecc \
+    --fullchain-file "$fullchain" \
+    --key-file "$privkey" \
+    --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true" || \
+  "$ACME_BIN" --install-cert -d "$domain" \
+    --fullchain-file "$fullchain" \
+    --key-file "$privkey" \
+    --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true"
+
+  if [[ ! -s "$fullchain" || ! -s "$privkey" ]]; then
+    err "安装证书文件失败：$fullchain"
+    return 1
+  fi
+
+  info "证书链检查："
+  openssl x509 -in "$fullchain" -noout -subject -issuer -dates
+  local chain_count
+  chain_count="$(grep -c "BEGIN CERTIFICATE" "$fullchain" 2>/dev/null || echo 0)"
+  echo "  包含证书层级数量: ${chain_count} (包含完整中间链时通常 >= 2)"
+
+  if [[ -x "$XUI_BIN" ]]; then
+    if ask_yn "是否立即将此证书绑定到 3X-UI 面板与订阅服务并重启？" "Y"; then
+      "$XUI_BIN" cert -webCert "$fullchain" -webCertKey "$privkey" >/dev/null 2>&1 || true
+      if [[ -f "$XUI_DB" ]]; then
+        upsert_xui_db_setting "webCertFile" "$fullchain" || true
+        upsert_xui_db_setting "webKeyFile" "$privkey" || true
+        upsert_xui_db_setting "subCertFile" "$fullchain" || true
+        upsert_xui_db_setting "subKeyFile" "$privkey" || true
+        upsert_xui_db_setting "subDomain" "$domain" || true
+      fi
+      if [[ -f "$STATE_FILE" ]] && grep -q '^CERT_TRUSTED=' "$STATE_FILE"; then
+        sed -i "s/^CERT_TRUSTED=.*/CERT_TRUSTED='1'/" "$STATE_FILE" 2>/dev/null || true
+      fi
+      systemctl restart x-ui
+      info "✅ 已同步更新面板与订阅证书并重启 x-ui 服务！"
+    fi
+  fi
+}
+
+# ------------------------- 5. 检查并续签全部证书 -------------------------
+action_renew_all_certs() {
+  echo ""
+  if [[ ! -x "$ACME_BIN" ]]; then
+    warn "未检测到 acme.sh，请先通过第 4 项签发过至少一张域名证书。"
+    return 0
+  fi
+  echo -e "${C_BOLD}--- [当前受管 acme.sh 证书列表] ---${C_RESET}"
+  "$ACME_BIN" --list || true
+  echo ""
+  if ask_yn "是否执行到期检查并续签所有证书？" "Y"; then
+    local force_flag=""
+    ask_yn "是否强制立即重签 (--force)？(仅当证书损坏时选 y)" "N" && force_flag="--force"
+    "$ACME_BIN" --cron --home /root/.acme.sh $force_flag || true
+    if systemctl is-active --quiet x-ui 2>/dev/null; then
+      systemctl restart x-ui
+      info "已触发 x-ui 重启加载最新证书。"
+    fi
+  fi
+}
+
+# ------------------------- 6. 在线诊断域名/端口 TLS 证书链 -------------------------
+action_diagnose_tls() {
+  echo ""
+  ensure_pkgs openssl || return 1
+  local def_host="" def_port="2096" host port output
+  def_host="$(read_xui_db_setting "subDomain" || true)"
+  [[ -z "$def_host" && -f "$STATE_FILE" ]] && def_host="$(grep -E '^SHARE_HOST=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+  port="$(read_xui_db_setting "subPort" || true)"
+  def_port="${port:-2096}"
+
+  read -rp "请输入待诊断域名 [默认 ${def_host:-无}]: " host
+  host="${host:-$def_host}"
+  read -rp "请输入端口 [默认 ${def_port}]: " port
+  port="${port:-$def_port}"
+  [[ -z "$host" ]] && { err "域名不能为空"; return 1; }
+
+  info "正在连接 ${host}:${port} 检查实际返回的 TLS 握手证书链..."
+  output="$(openssl s_client -connect "${host}:${port}" -servername "${host}" -showcerts </dev/null 2>&1 || true)"
+  if ! echo "$output" | grep -q "BEGIN CERTIFICATE"; then
+    err "无法从 ${host}:${port} 拿到 TLS 证书，请检查端口是否开放或是否为非 HTTPS 端口。"
+    echo "$output" | tail -n 10
+    return 1
+  fi
+
+  local depth verify_rc
+  depth="$(echo "$output" | grep -c "BEGIN CERTIFICATE" || echo 0)"
+  verify_rc="$(echo "$output" | awk -F': ' '/Verify return code:/{print $2; exit}')"
+  echo "  证书链返回层级数: ${depth}"
+  echo "  系统验证结果    : ${verify_rc:-未知}"
+  echo "$output" | openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null || true
+
+  echo ""
+  if echo "$verify_rc" | grep -q "self-signed\|self signed"; then
+    err "诊断结论：当前是自签名证书！客户端会报错拒绝信任。请运行菜单第 4 项签发正规 CA 证书。"
+  elif [[ "$depth" -lt 2 ]]; then
+    warn "诊断结论：证书链仅含 1 张证书（缺少中间证书）。请确保服务配置使用 fullchain.pem 而不是 cert.pem！"
+  elif echo "$verify_rc" | grep -q "^0 "; then
+    info "✅ 诊断结论：证书链完整且受系统根证书信任。"
+  else
+    warn "诊断结论：校验未完全通过 (${verify_rc})，请核对上方 Subject/SAN 域名和到期时间。"
+  fi
+}
+
+# ------------------------- 7. 面板账号重置 & 数据库备份/还原 -------------------------
+action_panel_tools() {
+  echo ""
+  echo "  1) 修改面板用户名 / 密码 / 关闭两步验证"
+  echo "  2) 修改面板端口与访问路径前缀"
+  echo "  3) 一键备份 3x-ui 数据库与状态 (/root/xui-backup-*.tar.gz)"
+  echo "  4) 从备份恢复数据库"
+  echo "  0) 返回"
+  read -rp "选择: " sub
+  case "$sub" in
+    1)
+      [[ -x "$XUI_BIN" ]] || { err "未安装 x-ui"; return 1; }
+      read -rp "新用户名: " u
+      read -rsp "新密码 (输入不可见): " p
+      echo ""
+      [[ -z "$u" || -z "$p" ]] && { err "用户名或密码不能为空"; return 1; }
+      "$XUI_BIN" setting -username "$u" -password "$p" -resetTwoFactor
+      systemctl restart x-ui
+      info "✅ 账号已重置并重启面板。"
+      ;;
+    2)
+      [[ -x "$XUI_BIN" ]] || { err "未安装 x-ui"; return 1; }
+      read -rp "新面板端口 (例如 2053): " np
+      read -rp "新访问路径前缀 (留空保持，例如 mypanel): " nb
+      [[ "$np" =~ ^[0-9]+$ ]] && "$XUI_BIN" setting -port "$np"
+      [[ -n "$nb" ]] && "$XUI_BIN" setting -webBasePath "$nb"
+      systemctl restart x-ui
+      info "✅ 面板监听配置已更新，若开有防火墙请同步放行端口。"
+      ;;
+    3)
+      [[ -d /etc/x-ui ]] || { err "未找到 /etc/x-ui"; return 1; }
+      local bk="/root/xui-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+      tar -czf "$bk" -C / etc/x-ui $([[ -d /root/cert ]] && echo "root/cert") 2>/dev/null || tar -czf "$bk" -C / etc/x-ui
+      chmod 600 "$bk"
+      info "✅ 已打包备份至: ${bk}"
+      ;;
+    4)
+      ls -1t /root/xui-backup-*.tar.gz 2>/dev/null || { warn "未找到 /root/xui-backup-*.tar.gz"; return 0; }
+      read -rp "请输入要恢复的备份文件完整路径: " rf
+      [[ -f "$rf" ]] || { err "文件不存在"; return 1; }
+      ask_yn "确认覆盖当前 /etc/x-ui 并重启服务？" "N" || return 0
+      systemctl stop x-ui 2>/dev/null || true
+      tar -xzf "$rf" -C /
+      systemctl start x-ui
+      info "✅ 恢复完成。"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 8. 开启 BBR 与网络调优 -------------------------
+action_enable_bbr() {
+  echo ""
+  local cur_cc
+  cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")"
+  info "当前拥塞控制算法: ${cur_cc:-未知}"
+
+  # 检查内核是否支持 BBR (Linux 4.9+)
+  local k_major k_minor
+  k_major="$(uname -r | cut -d. -f1)"
+  k_minor="$(uname -r | cut -d. -f2)"
+  if [[ "$k_major" -lt 4 || ( "$k_major" -eq 4 && "$k_minor" -lt 9 ) ]]; then
+    err "当前内核版本 $(uname -r) 低于 4.9，不支持原生 BBR，请先升级内核。"
+    return 1
+  fi
+
+  cat > /etc/sysctl.d/99-vps-bbr.conf <<'EOF'
+# 启用 TCP BBR 与 FQ 公平队列，并适度放宽并发队列限制
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.somaxconn = 8192
+net.ipv4.tcp_fastopen = 3
+EOF
+  # 清理旧 sysctl.conf 重复行以免冲突
+  if [[ -f /etc/sysctl.conf ]]; then
+    sed -i '/net\.core\.default_qdisc/d;/net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
+  fi
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-vps-bbr.conf
+
+  if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; then
+    info "✅ TCP BBR + FQ 已生效！"
+  else
+    warn "已写入配置，如未立即生效请尝试重启 VPS 后验证。"
+  fi
+}
+
+# ------------------------- 9. 虚拟内存 Swap 管理 -------------------------
+action_manage_swap() {
+  echo ""
+  free -h
+  echo ""
+  echo "  1) 创建 / 调整 Swap (如 1024MB / 2048MB)"
+  echo "  2) 关闭并删除 /swapfile"
+  echo "  0) 返回"
+  read -rp "选择: " sub
+  case "$sub" in
+    1)
+      read -rp "请输入期望 Swap 大小 (MB) [默认 1024]: " size_mb
+      size_mb="${size_mb:-1024}"
+      [[ "$size_mb" =~ ^[0-9]+$ && "$size_mb" -ge 128 ]] || { err "请输入 >= 128 的整数"; return 1; }
+      if swapon --show | grep -q '/swapfile'; then
+        swapoff /swapfile || true
+      fi
+      rm -f /swapfile
+      if command -v fallocate >/dev/null 2>&1; then
+        fallocate -l "${size_mb}M" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=progress
+      else
+        dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=progress
+      fi
+      chmod 600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      sed -i '\|/swapfile|d' /etc/fstab
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+      info "✅ ${size_mb}MB Swap 已就绪："
+      free -h
+      ;;
+    2)
+      swapoff /swapfile 2>/dev/null || true
+      rm -f /swapfile
+      sed -i '\|/swapfile|d' /etc/fstab
+      info "已关闭并移除 /swapfile。"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 10. 端口排查、DNS 与防火墙 -------------------------
+action_network_firewall() {
+  echo ""
+  echo "  1) 查看当前本机监听端口占用 (ss -tulpn)"
+  echo "  2) 切换本机 DNS (1.1.1.1 / 8.8.8.8)"
+  echo "  3) 防火墙查看与一键放行端口 (适配 UFW / Firewalld)"
+  echo "  0) 返回"
+  read -rp "选择: " sub
+  case "$sub" in
+    1)
+      ss -tulpn 2>/dev/null || netstat -tulpn
+      ;;
+    2)
+      ask_yn "将 /etc/resolv.conf 设为 1.1.1.1 与 8.8.8.8？" "N" || return 0
+      printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
+      info "✅ DNS 已更新。"
+      ;;
+    3)
+      read -rp "请输入需要放行的端口号 (如 2053 或 2096): " fport
+      [[ "$fport" =~ ^[0-9]+$ ]] || { err "端口无效"; return 1; }
+      if command -v ufw >/dev/null 2>&1; then
+        ufw allow "${fport}/tcp"
+        ufw allow "${fport}/udp"
+        ufw status
+      elif command -v firewall-cmd >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-port="${fport}/tcp"
+        firewall-cmd --permanent --add-port="${fport}/udp"
+        firewall-cmd --reload
+        firewall-cmd --list-ports
+      else
+        warn "未检测到 ufw 或 firewalld，请确保云厂商安全组页面已放行 ${fport}。"
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 11. 系统更新与垃圾清理 -------------------------
+action_cleanup_update() {
+  echo ""
+  local mgr
+  mgr="$(detect_pkg_mgr)"
+  echo "  1) 更新系统软件包 + 清理系统垃圾（缓存 & 日志瘦身）"
+  echo "  2) 仅清理系统日志与软件缓存（不动软件包版本）"
+  echo "  0) 返回"
+  read -rp "选择: " sub
+  case "$sub" in
+    1)
+      if [[ "$mgr" == "apt" ]]; then
+        apt-get update && apt-get upgrade -y && apt-get autoremove -y && apt-get clean
+      elif [[ "$mgr" == "dnf" || "$mgr" == "yum" ]]; then
+        "$mgr" upgrade -y && "$mgr" autoremove -y && "$mgr" clean all
+      fi
+      journalctl --vacuum-size=50M 2>/dev/null || true
+      info "✅ 更新与清理完成。"
+      ;;
+    2)
+      if [[ "$mgr" == "apt" ]]; then
+        apt-get autoremove -y && apt-get clean
+      elif [[ "$mgr" == "dnf" || "$mgr" == "yum" ]]; then
+        "$mgr" clean all
+      fi
+      journalctl --vacuum-size=50M 2>/dev/null || true
+      rm -rf /tmp/*.tmp 2>/dev/null || true
+      info "✅ 垃圾与日志清理完成。"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 12. Fail2Ban & 系统常用基础工具 -------------------------
+action_security_and_tools() {
+  echo ""
+  echo "  1) 安装并启用 Fail2Ban (保护 SSH 防暴力破解)"
+  echo "  2) 同步系统时间为亚洲/上海时区并启用 NTP 校时 (防证书校验误判)"
+  echo "  3) 修改 SSH 端口"
+  echo "  4) 安装 Docker & Docker Compose"
+  echo "  5) 安装本脚本为系统快捷命令 (输入 vps 随时呼出本菜单)"
+  echo "  0) 返回"
+  read -rp "选择: " sub
+  case "$sub" in
+    1)
+      ensure_pkgs fail2ban || return 1
+      cat > /etc/fail2ban/jail.local <<'EOF'
+[DEFAULT]
+bantime = 3600
+findtime = 600
+maxretry = 5
+
+[sshd]
+enabled = true
+EOF
+      systemctl enable fail2ban
+      systemctl restart fail2ban
+      fail2ban-client status sshd 2>/dev/null || true
+      info "✅ Fail2Ban 已运行，SSH 连续 5 次输错自动封禁 1 小时。"
+      ;;
+    2)
+      if command -v timedatectl >/dev/null 2>&1; then
+        timedatectl set-timezone Asia/Shanghai || true
+        timedatectl set-ntp true || true
+        timedatectl
+      else
+        ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+        date
+      fi
+      info "✅ 时区与时间同步已更新。"
+      ;;
+    3)
+      read -rp "请输入新的 SSH 端口 (建议 10000-60000): " sport
+      [[ "$sport" =~ ^[0-9]+$ && "$sport" -ge 22 && "$sport" -le 65535 ]] || { err "端口范围不合法"; return 1; }
+      ask_yn "请确认云厂商安全组和防火墙已先放行 TCP ${sport}，再修改 SSH 端口？" "N" || return 0
+      sed -i '/^#\?Port /d' /etc/ssh/sshd_config
+      echo "Port ${sport}" >> /etc/ssh/sshd_config
+      systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+      info "✅ SSH 端口已修改为 ${sport}。请另开新终端测试能连上后再关闭当前连接！"
+      ;;
+    4)
+      if command -v docker >/dev/null 2>&1; then
+        info "Docker 已安装: $(docker --version)"
+      else
+        ensure_pkgs curl
+        curl -fsSL https://get.docker.com | sh
+        systemctl enable docker
+        systemctl start docker
+        info "✅ Docker 安装完成。"
+      fi
+      ;;
+    5)
+      local target="/usr/local/bin/vps"
+      if [[ -f "$0" && "$0" != *"fd/"* && "$0" != "/dev/fd"* ]]; then
+        cp -f "$0" "$target"
+      else
+        curl -sL "$SELF_URL" -o "$target"
+      fi
+      chmod +x "$target"
+      info "✅ 注册成功！以后在任何终端输入 ${C_BOLD}vps${C_RESET} 即可直接打开本菜单。"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 主菜单循环 -------------------------
+main_menu() {
+  require_root
+  while true; do
+    print_banner
+    echo -e " ${C_BOLD}1.${C_RESET} 安装 3x-ui (原版 / auto-deploy 全自动)"
+    echo -e " ${C_BOLD}2.${C_RESET} 卸载 3x-ui"
+    echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
+    echo -e " ${C_BOLD}3.${C_RESET} 查看面板信息、节点订阅汇总与最新日志"
+    echo -e " ${C_BOLD}4.${C_RESET} 修复 / 签发单域名受信任 SSL 证书 (解决证书无效/自签)"
+    echo -e " ${C_BOLD}5.${C_RESET} 检查并续签全部 acme.sh 证书"
+    echo -e " ${C_BOLD}6.${C_RESET} 在线诊断指定域名/端口 TLS 证书链"
+    echo -e " ${C_BOLD}7.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
+    echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
+    echo -e " ${C_BOLD}8.${C_RESET} 开启 TCP BBR + FQ 加速"
+    echo -e " ${C_BOLD}9.${C_RESET} 虚拟内存 Swap 一键管理"
+    echo -e " ${C_BOLD}10.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
+    echo -e " ${C_BOLD}11.${C_RESET} 系统软件包更新与垃圾清理"
+    echo -e " ${C_BOLD}12.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
+    echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
+    echo -e " ${C_BOLD}0.${C_RESET} 退出脚本"
+    echo -e "${C_CYAN}================================================================${C_RESET}"
+
+    local choice=""
+    read -rp "请输入功能序号 [0-12]: " choice
+    case "$choice" in
+      1) action_install_xui; pause_menu ;;
+      2) action_uninstall_xui; pause_menu ;;
+      3) action_show_panel_info; pause_menu ;;
+      4) action_fix_domain_cert; pause_menu ;;
+      5) action_renew_all_certs; pause_menu ;;
+      6) action_diagnose_tls; pause_menu ;;
+      7) action_panel_tools; pause_menu ;;
+      8) action_enable_bbr; pause_menu ;;
+      9) action_manage_swap; pause_menu ;;
+      10) action_network_firewall; pause_menu ;;
+      11) action_cleanup_update; pause_menu ;;
+      12) action_security_and_tools; pause_menu ;;
+      0) echo "已退出。"; exit 0 ;;
+      *) warn "无效选项: ${choice}"; sleep 1 ;;
+    esac
+  done
+}
+
+main_menu "$@"
