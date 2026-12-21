@@ -128,12 +128,13 @@ recover_legacy_state() {
     DOMAIN="${DOMAIN:-}"
     SHARE_HOST="${SHARE_HOST:-${SERVER_IP}}"
   fi
-  [[ -z "${PANEL_PASS:-}" ]] && PANEL_PASS="$(openssl rand -base64 12 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 14 || echo "Admin123456")"
-  [[ -z "${PANEL_PATH:-}" ]] && PANEL_PATH="$(openssl rand -hex 6 2>/dev/null || echo "p$(date +%s)")"
-  [[ -z "${SUB_PATH:-}" ]] && SUB_PATH="/$(openssl rand -hex 8 2>/dev/null || echo "s$(date +%s)")/"
-  [[ -z "${VMESS_WS_PATH:-}" ]] && VMESS_WS_PATH="/$(openssl rand -hex 6 2>/dev/null || echo "ws")"
-  [[ -z "${HY2_PASS:-}" ]] && HY2_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
-  [[ -z "${TUIC_PASS:-}" ]] && TUIC_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
+  if [[ -z "${PANEL_PASS:-}" ]]; then PANEL_PASS="$(openssl rand -base64 12 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 14 || echo "Admin123456")"; fi
+  if [[ -z "${PANEL_PATH:-}" ]]; then PANEL_PATH="$(openssl rand -hex 6 2>/dev/null || echo "p$(date +%s)")"; fi
+  if [[ -z "${SUB_PATH:-}" ]]; then SUB_PATH="/$(openssl rand -hex 8 2>/dev/null || echo "s$(date +%s)")/"; fi
+  if [[ -z "${VMESS_WS_PATH:-}" ]]; then VMESS_WS_PATH="/$(openssl rand -hex 6 2>/dev/null || echo "ws")"; fi
+  if [[ -z "${HY2_PASS:-}" ]]; then HY2_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"; fi
+  if [[ -z "${TUIC_PASS:-}" ]]; then TUIC_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"; fi
+  return 0
 }
 
 ask() {
@@ -479,9 +480,9 @@ if [[ "${REPAIR_MODE}" -eq 0 || -z "${PRIVATE_KEY:-}" || -z "${PUBLIC_KEY:-}" ]]
   PRIVATE_KEY="$(echo "${KEY_OUT}" | awk -F': ' '/Private[Kk]ey|Private key/{print $2}' | tr -d ' \r\n')"
   PUBLIC_KEY="$(echo "${KEY_OUT}"  | awk -F': ' '/Public key|Password/{print $2}' | tr -d ' \r\n')"
 fi
-[[ "${REPAIR_MODE}" -eq 0 || -z "${SHORT_ID:-}" ]]    && SHORT_ID="$(openssl rand -hex 8)"
-[[ "${REPAIR_MODE}" -eq 0 || -z "${CLIENT_UUID:-}" ]] && CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-[[ "${REPAIR_MODE}" -eq 0 || -z "${SUB_ID:-}" ]]      && SUB_ID="$(openssl rand -hex 8)"
+if [[ "${REPAIR_MODE}" -eq 0 || -z "${SHORT_ID:-}" ]]; then SHORT_ID="$(openssl rand -hex 8)"; fi
+if [[ "${REPAIR_MODE}" -eq 0 || -z "${CLIENT_UUID:-}" ]]; then CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"; fi
+if [[ "${REPAIR_MODE}" -eq 0 || -z "${SUB_ID:-}" ]]; then SUB_ID="$(openssl rand -hex 8)"; fi
 
 # ========================= 5. 3X-UI API 原生创建四协议入站 =========================
 log "5/7 通过 3X-UI 原生 API 创建四协议入站 (VLESS / VMess / Hysteria2 / TUIC)..."
