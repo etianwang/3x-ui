@@ -451,7 +451,7 @@ CLIENT_PAYLOAD="$(jq -nc \
       limitIp: 0,
       totalGB: 0,
       expiryTime: 0,
-      tgId: "",
+      tgId: 0,
       reset: 0
     },
     inboundIds: $ids
