@@ -451,11 +451,89 @@ INSECURE_FLAG=1
 [[ "${CERT_TRUSTED}" -eq 1 ]] && INSECURE_FLAG=0
 
 # ========================= 3. 安装与初始化 3X-UI =========================
+# 安全去除官方预编译二进制中的赞助商广告源（等长字节替换，保留原版备份）
+strip_xui_panel_ads() {
+  local bin="/usr/local/x-ui/x-ui"
+  [[ -x "${bin}" ]] || return 0
+  if ! grep -qaE "MHSanaei/sponsors|sponsors\.sanaei\.dev" "${bin}" 2>/dev/null; then
+    return 0
+  fi
+
+  local bak="${bin}.orig.bak"
+  local tmp="${bin}.patched.$$"
+  [[ -f "${bak}" ]] || { cp -f "${bin}" "${bak}" && chmod 755 "${bak}"; }
+
+  local patched=0
+  if command -v python3 >/dev/null 2>&1; then
+    patched="$(python3 - "${bin}" "${tmp}" <<'PY' || true
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    data = f.read()
+urls = [
+    b"https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/sponsors.json",
+    b"https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/logos/",
+    b"https://sponsors.sanaei.dev/3X/sponsors.json",
+    b"https://sponsors.sanaei.dev/3X/logos/",
+]
+cnt = 0
+for old in urls:
+    rep = (b"http://127.0.0.1:9/noads-" + b"0" * len(old))[:len(old)]
+    if len(old) == len(rep) and old in data:
+        cnt += data.count(old)
+        data = data.replace(old, rep)
+with open(dst, "wb") as f:
+    f.write(data)
+print(cnt)
+PY
+)"
+  elif command -v perl >/dev/null 2>&1; then
+    patched="$(perl -e '
+      use strict; use warnings;
+      my ($src, $dst) = @ARGV;
+      open my $in, "<:raw", $src or exit 1;
+      local $/; my $data = <$in>;
+      close $in;
+      my @urls = (
+        "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/sponsors.json",
+        "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/logos/",
+        "https://sponsors.sanaei.dev/3X/sponsors.json",
+        "https://sponsors.sanaei.dev/3X/logos/",
+      );
+      my $cnt = 0;
+      for my $old (@urls) {
+        my $len = length($old);
+        my $rep = substr("http://127.0.0.1:9/noads-" . ("0" x $len), 0, $len);
+        my $n = ($data =~ s/\Q$old\E/$rep/g);
+        $cnt += $n if $n;
+      }
+      open my $out, ">:raw", $dst or exit 1;
+      print {$out} $data;
+      close $out;
+      print $cnt;
+    ' "${bin}" "${tmp}" 2>/dev/null || echo 0)"
+  else
+    warn "未检测到 python3 或 perl，跳过自动去广告"
+    return 0
+  fi
+
+  if [[ -n "${patched}" && "${patched}" -gt 0 && -f "${tmp}" ]]; then
+    chmod 755 "${tmp}"
+    if "${tmp}" -v >/dev/null 2>&1; then
+      mv -f "${tmp}" "${bin}"
+      log "已自动去除面板登录页与页首顶部广告 (${patched} 处，原版已备份至 ${bak})"
+      return 0
+    fi
+  fi
+  rm -f "${tmp}" 2>/dev/null || true
+}
+
 log "3/7 检查 / 安装 3X-UI..."
 if ! command -v x-ui >/dev/null 2>&1; then
   XUI_NONINTERACTIVE=1 bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
 fi
 command -v x-ui >/dev/null 2>&1 || err "3X-UI 安装失败"
+strip_xui_panel_ads || true
 
 if [[ "${REPAIR_MODE}" -eq 1 ]]; then
   # 补齐模式：不覆盖已有账号密码与路径，仅获取 CLI Admin API Token
@@ -464,7 +542,8 @@ if [[ "${REPAIR_MODE}" -eq 1 ]]; then
   if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
     API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
   fi
-  systemctl is-active --quiet x-ui || { systemctl restart x-ui; sleep 2; }
+  systemctl restart x-ui
+  sleep 2
 else
   # 全装模式：先停止服务再写配置并签发 CLI Admin API Token（避免 SQLite 锁竞争，适配 3X-UI v3.12+）
   systemctl stop x-ui >/dev/null 2>&1 || true

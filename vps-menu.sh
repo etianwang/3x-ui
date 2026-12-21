@@ -226,6 +226,9 @@ action_install_xui() {
     1)
       ensure_pkgs curl socat sqlite3 cron
       bash <(curl -Ls "$INSTALL_URL")
+      echo ""
+      info "安装流程结束，正在自动执行面板去广告（屏蔽登录页与页首顶部赞助商广告）..."
+      patch_xui_ads_binary "auto" || warn "自动去广告未完成，稍后可在主菜单 [7 -> 6] 手动重试。"
       ;;
     2)
       local local_dir
@@ -237,6 +240,7 @@ action_install_xui() {
         info "正在从仓库拉取 auto-deploy.sh ..."
         bash <(curl -Ls "$AUTO_DEPLOY_URL")
       fi
+      patch_xui_ads_binary "auto" >/dev/null 2>&1 || true
       ;;
     *) return 0 ;;
   esac
@@ -613,6 +617,160 @@ fix_sub_diagnostics() {
   echo "  subEncrypt=${sub_enc:-默认(true)}  subJsonAutoDetect=${json_auto:-false}  subClashAutoDetect=${clash_auto:-false}"
   [[ "$json_auto" == "true" ]] && warn "  提示：subJsonAutoDetect=true 若配置了 UA 正则，可能使部分客户端收到 JSON 而非 Base64。"
   [[ -n "$sample_sub" ]] && probe_local_subscription "$sample_sub"
+
+  echo ""
+  echo -e "${C_BOLD}=== 5) 面板广告状态检查 ===${C_RESET}"
+  if [[ -x "$XUI_BIN" ]] && grep -qaE "MHSanaei/sponsors|sponsors\.sanaei\.dev" "$XUI_BIN" 2>/dev/null; then
+    warn "  检测到面板二进制中仍包含官方赞助商推广源（登录页及页首顶部将展示广告）。"
+    warn "  可执行本菜单第 6 项一键去除。"
+  else
+    info "  面板二进制已去除赞助商广告源。"
+  fi
+}
+
+# 安全等长替换二进制中的官方赞助商拉取 URL，屏蔽登录页与页首顶部广告（不影响 raw.githubusercontent.com）
+patch_xui_ads_binary() {
+  local mode="${1:-manual}"
+  [[ -x "$XUI_BIN" ]] || { [[ "$mode" == "auto" ]] || err "未找到 ${XUI_BIN}"; return 1; }
+
+  if ! grep -qaE "MHSanaei/sponsors|sponsors\.sanaei\.dev" "$XUI_BIN" 2>/dev/null; then
+    if grep -qa "http://127.0.0.1:9/noads-" "$XUI_BIN" 2>/dev/null; then
+      info "✅ 面板去广告已处于生效状态，无需重复处理。"
+    else
+      warn "未在 ${XUI_BIN} 中匹配到已知赞助商 URL（当前版本可能已无广告或使用了全新地址）。"
+    fi
+    return 0
+  fi
+
+  local orig_bak="${XUI_BIN}.orig.bak"
+  local tmp_bin="${XUI_BIN}.patched.$$"
+  if [[ ! -f "$orig_bak" ]]; then
+    cp -f "$XUI_BIN" "$orig_bak"
+    chmod 755 "$orig_bak"
+  fi
+
+  local patched_cnt=0
+  if ! command -v python3 >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then
+    ensure_pkgs python3 || { rm -f "$tmp_bin"; return 1; }
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    patched_cnt="$(python3 - "$XUI_BIN" "$tmp_bin" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    data = f.read()
+
+urls = [
+    b"https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/sponsors.json",
+    b"https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/logos/",
+    b"https://sponsors.sanaei.dev/3X/sponsors.json",
+    b"https://sponsors.sanaei.dev/3X/logos/",
+]
+count = 0
+for old in urls:
+    rep = (b"http://127.0.0.1:9/noads-" + b"0" * len(old))[:len(old)]
+    assert len(old) == len(rep)
+    n = data.count(old)
+    if n:
+        count += n
+        data = data.replace(old, rep)
+
+with open(dst, "wb") as f:
+    f.write(data)
+print(count)
+PY
+)"
+  else
+    patched_cnt="$(perl -e '
+      use strict; use warnings;
+      my ($src, $dst) = @ARGV;
+      open my $in, "<:raw", $src or die $!;
+      local $/; my $data = <$in>;
+      close $in;
+      my @urls = (
+        "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/sponsors.json",
+        "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/logos/",
+        "https://sponsors.sanaei.dev/3X/sponsors.json",
+        "https://sponsors.sanaei.dev/3X/logos/",
+      );
+      my $count = 0;
+      for my $old (@urls) {
+        my $len = length($old);
+        my $rep = substr("http://127.0.0.1:9/noads-" . ("0" x $len), 0, $len);
+        die "length mismatch" if length($rep) != $len;
+        my $n = ($data =~ s/\Q$old\E/$rep/g);
+        $count += $n if $n;
+      }
+      open my $out, ">:raw", $dst or die $!;
+      print {$out} $data;
+      close $out;
+      print $count;
+    ' "$XUI_BIN" "$tmp_bin")"
+  fi
+
+  chmod 755 "$tmp_bin"
+  if [[ -z "$patched_cnt" || "$patched_cnt" -eq 0 ]]; then
+    rm -f "$tmp_bin"
+    warn "未替换任何广告地址。"
+    return 0
+  fi
+
+  # 原子替换前试运行版本查询，确保等长修补未破坏可执行文件结构
+  if ! "$tmp_bin" -v >/dev/null 2>&1; then
+    rm -f "$tmp_bin"
+    err "修补后二进制校验失败，已自动放弃修改并保持原文件不变！"
+    return 1
+  fi
+
+  mv -f "$tmp_bin" "$XUI_BIN"
+  if systemctl is-active --quiet x-ui 2>/dev/null; then
+    systemctl restart x-ui
+    sleep 2
+  fi
+
+  info "✅ 已屏蔽 ${patched_cnt} 处赞助商广告源并重启面板（原版备份: ${orig_bak}）。"
+  # 本地回环验证 /sponsors 返回（失败或空列表即代表登录页与首页顶部广告不再显示）
+  local p_port p_base p_scheme cert_f key_f sp_res
+  p_port="$(read_xui_setting "port" || true)"
+  p_base="$(read_xui_setting "webBasePath" || true)"
+  [[ -z "$p_base" ]] && p_base="/"
+  [[ "$p_base" == /* ]] || p_base="/${p_base}"
+  [[ "$p_base" == */ ]] || p_base="${p_base}/"
+  cert_f="$(read_xui_db_setting "webCertFile" || true)"
+  key_f="$(read_xui_db_setting "webKeyFile" || true)"
+  p_scheme="http"
+  [[ -s "$cert_f" && -s "$key_f" ]] && p_scheme="https"
+  if [[ -n "$p_port" ]]; then
+    sp_res="$(curl -k -sS --max-time 4 "${p_scheme}://127.0.0.1:${p_port}${p_base}sponsors" 2>/dev/null || true)"
+    if echo "$sp_res" | grep -q '"success":false'; then
+      info "✅ 面板 /sponsors 接口实测已清空（登录页及页首顶部广告已隐藏，请 Ctrl+F5 强刷浏览器）。"
+    fi
+  fi
+}
+
+restore_xui_ads_binary() {
+  local orig_bak="${XUI_BIN}.orig.bak"
+  [[ -x "$orig_bak" ]] || { warn "未找到原版备份文件: ${orig_bak}"; return 1; }
+  ask_yn "确认恢复原版 ${XUI_BIN}（将重新显示赞助商广告）？" "N" || return 0
+  cp -f "$orig_bak" "${XUI_BIN}.restore.$$"
+  chmod 755 "${XUI_BIN}.restore.$$"
+  mv -f "${XUI_BIN}.restore.$$" "$XUI_BIN"
+  systemctl restart x-ui 2>/dev/null || true
+  info "✅ 已恢复原版二进制文件。"
+}
+
+fix_panel_ads_menu() {
+  echo ""
+  echo "  1) 一键去除面板登录页与页首顶部广告（安全等长替换 + 保留原版备份）"
+  echo "  2) 还原原版程序（从 /usr/local/x-ui/x-ui.orig.bak 恢复）"
+  echo "  0) 返回"
+  read -rp "选择 [0-2]: " ac
+  case "$ac" in
+    1) patch_xui_ads_binary "manual" ;;
+    2) restore_xui_ads_binary ;;
+    *) return 0 ;;
+  esac
 }
 
 # 一键解除 HWID 限制（同步清理 clients 表与 inbounds.settings JSON）
@@ -779,14 +937,16 @@ action_common_fixes() {
   echo "  3) 修复 2096 订阅页与面板自签证书无效 (签发正规 CA 证书)"
   echo "  4) 恢复标准 Base64 订阅返回 (关闭 UA 自动识别 JSON/Clash 冲突)"
   echo "  5) 修复节点端口拒连 / 未监听 (放行所有入站端口并重启 x-ui 核验)"
+  echo "  6) 去除面板登录页与页首顶部广告 (屏蔽赞助商推广 / 支持还原)"
   echo "  0) 返回"
-  read -rp "选择 [0-5]: " sub
+  read -rp "选择 [0-6]: " sub
   case "$sub" in
     1) fix_sub_diagnostics ;;
     2) fix_hwid_limit_zero ;;
     3) action_fix_domain_cert ;;
     4) fix_sub_standard_format ;;
     5) fix_ports_and_restart ;;
+    6) fix_panel_ads_menu ;;
     *) return 0 ;;
   esac
 }
