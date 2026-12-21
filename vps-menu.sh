@@ -791,7 +791,220 @@ action_common_fixes() {
   esac
 }
 
-# ------------------------- 8. 面板账号重置 & 数据库备份/还原 -------------------------
+# ------------------------- 8. 开放 API 接入总面板 (输出地址与 API 密钥) -------------------------
+# 汇总当前面板连接参数（Scheme/Address/Port/BasePath），通过 x-ui 原生 CLI 签发或轮换
+# 带独立名称和最小权限的 API Token，并支持本机回环鉴权验证与端口放行。
+detect_panel_endpoint_info() {
+  PANEL_PORT_VAL="$(read_xui_setting "port" || true)"
+  PANEL_PORT_VAL="${PANEL_PORT_VAL:-2053}"
+
+  PANEL_BASE_VAL="$(read_xui_setting "webBasePath" || true)"
+  [[ -z "$PANEL_BASE_VAL" ]] && PANEL_BASE_VAL="/"
+  [[ "$PANEL_BASE_VAL" == /* ]] || PANEL_BASE_VAL="/${PANEL_BASE_VAL}"
+  [[ "$PANEL_BASE_VAL" == */ ]] || PANEL_BASE_VAL="${PANEL_BASE_VAL}/"
+
+  local cert_f key_f listen_raw
+  cert_f="$(read_xui_db_setting "webCertFile" || true)"
+  key_f="$(read_xui_db_setting "webKeyFile" || true)"
+  if [[ -s "$cert_f" && -s "$key_f" ]]; then
+    PANEL_SCHEME_VAL="https"
+  else
+    PANEL_SCHEME_VAL="http"
+  fi
+
+  listen_raw="$("$XUI_BIN" setting -getListen 2>/dev/null || true)"
+  PANEL_LISTEN_VAL="$(echo "$listen_raw" | awk -F'listenIP:' '{print $2}' | tr -d ' \r\n')"
+
+  local pub_ip cert_cn sub_domain state_host
+  pub_ip="$(get_public_ip)"
+  sub_domain="$(read_xui_db_setting "subDomain" || true)"
+  state_host=""
+  [[ -f "$STATE_FILE" ]] && state_host="$(grep -E '^SHARE_HOST=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
+  cert_cn=""
+  if [[ -s "$cert_f" ]]; then
+    cert_cn="$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null | sed -n 's/.*CN[ ]*=[ ]*\([^,/]*\).*/\1/p' | tr -d ' \r\n' || true)"
+  fi
+
+  PANEL_PUB_IP="$pub_ip"
+  PANEL_CERT_FILE="$cert_f"
+  if [[ -n "$cert_cn" && "$cert_cn" != "localhost" && ! "$cert_cn" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    PANEL_ADDR_VAL="$cert_cn"
+  elif [[ -n "$sub_domain" ]]; then
+    PANEL_ADDR_VAL="$sub_domain"
+  elif [[ -n "$state_host" ]]; then
+    PANEL_ADDR_VAL="$state_host"
+  else
+    PANEL_ADDR_VAL="$pub_ip"
+  fi
+
+  PANEL_FULL_URL="${PANEL_SCHEME_VAL}://${PANEL_ADDR_VAL}:${PANEL_PORT_VAL}${PANEL_BASE_VAL}"
+}
+
+print_central_panel_card() {
+  local token_str="${1:-}" scope_str="${2:-}" name_str="${3:-}"
+  echo ""
+  echo -e "${C_CYAN}================ 总面板「添加远程节点」可直接复制 ================${C_RESET}"
+  echo -e " 协议 (Scheme)   : ${C_BOLD}${PANEL_SCHEME_VAL}${C_RESET}"
+  echo -e " 地址 (Address)  : ${C_BOLD}${PANEL_ADDR_VAL}${C_RESET}"
+  [[ "$PANEL_ADDR_VAL" != "$PANEL_PUB_IP" && "$PANEL_PUB_IP" != "获取失败" ]] && \
+  echo -e " 备选 IP 地址    : ${C_DIM}${PANEL_PUB_IP}${C_RESET}"
+  echo -e " 端口 (Port)     : ${C_BOLD}${PANEL_PORT_VAL}${C_RESET}"
+  echo -e " 基础路径 (Base) : ${C_BOLD}${PANEL_BASE_VAL}${C_RESET}"
+  if [[ -n "$token_str" ]]; then
+    echo -e " API 令牌(Token) : ${C_GREEN}${token_str}${C_RESET}"
+    echo -e " 令牌名称 / 权限 : ${name_str} (${scope_str})"
+  else
+    echo -e " API 令牌(Token) : ${C_DIM}(未在此生成新明文，需选择 1 签发或轮换)${C_RESET}"
+  fi
+  echo -e " 完整面板地址    : ${C_BOLD}${PANEL_FULL_URL}${C_RESET}"
+  echo -e "${C_CYAN}================================================================${C_RESET}"
+
+  if [[ "$PANEL_SCHEME_VAL" == "http" ]]; then
+    warn "当前面板未开启 HTTPS（总面板走公网直连建议先执行菜单第 4 项签发 SSL 证书）。"
+  else
+    local cert_status
+    cert_status="$(inspect_cert_file "$PANEL_CERT_FILE")"
+    echo -e " 面板证书状态    : ${cert_status}"
+    if echo "$cert_status" | grep -q "自签"; then
+      warn "面板当前是自签证书！若总面板校验 TLS 报错，建议执行菜单第 4 项签发正规证书。"
+    fi
+  fi
+}
+
+list_existing_api_tokens() {
+  [[ -f "$XUI_DB" ]] || return 1
+  ensure_pkgs sqlite3 || return 1
+  local has_tbl
+  has_tbl="$(sqlite3 "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='api_tokens';" 2>/dev/null || true)"
+  [[ -n "$has_tbl" ]] || { warn "当前版本数据库尚未包含 api_tokens 表，请先升级至新版 3x-ui。"; return 1; }
+
+  local rows
+  rows="$(sqlite3 -separator ' | ' "$XUI_DB" \
+    "SELECT id, name, scope, CASE WHEN enabled=1 THEN '启用' ELSE '禁用' END FROM api_tokens ORDER BY id;" 2>/dev/null || true)"
+  if [[ -z "$rows" ]]; then
+    echo "  (暂无已保存的 API 令牌)"
+  else
+    echo "  ID | 名称 | 权限范围 | 状态"
+    echo "$rows" | sed 's/^/  /'
+  fi
+}
+
+issue_central_panel_token() {
+  [[ -x "$XUI_BIN" ]] || { err "未找到 ${XUI_BIN}，请先安装 3x-ui"; return 1; }
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}"; return 1; }
+  ensure_pkgs sqlite3 || return 1
+
+  detect_panel_endpoint_info
+
+  if [[ "$PANEL_LISTEN_VAL" == "127.0.0.1" || "$PANEL_LISTEN_VAL" == "::1" ]]; then
+    warn "检测到面板当前仅监听本机地址 (${PANEL_LISTEN_VAL})，远程总面板将无法连接！"
+    if ask_yn "是否改为监听全部网卡 (0.0.0.0) 并重启面板？" "Y"; then
+      "$XUI_BIN" setting -listenIP "0.0.0.0"
+      systemctl restart x-ui
+      sleep 2
+      PANEL_LISTEN_VAL="0.0.0.0"
+      info "已修改 listenIP 为 0.0.0.0。"
+    fi
+  fi
+
+  local tname="" scope_choice="" tscope="node-sync"
+  read -rp "请输入 API 令牌名称 [默认 central-panel]: " tname
+  tname="${tname:-central-panel}"
+  tname="$(echo "$tname" | tr -d '\r\n' | sed 's/^ *//;s/ *$//')"
+  [[ -n "$tname" ]] || { err "令牌名称不能为空"; return 1; }
+
+  echo ""
+  echo "请选择 API 权限范围："
+  echo "  1) node-sync  - 节点同步（推荐：接入总面板同步入站/客户/流量与 Xray 状态）"
+  echo "  2) node-admin - 节点管理员（含节点同步 + 允许总面板远程升级本节点）"
+  echo "  3) admin      - 完全管理员（开放面板全部 API 接口）"
+  echo "  4) monitor    - 只读监控（仅查看状态与指标）"
+  read -rp "选择 [默认 1]: " scope_choice
+  case "${scope_choice:-1}" in
+    1) tscope="node-sync" ;;
+    2) tscope="node-admin" ;;
+    3) tscope="admin" ;;
+    4) tscope="monitor" ;;
+    *) err "无效权限选项"; return 1 ;;
+  esac
+
+  local esc_name="${tname//\'/\'\'}" exists_cnt=0
+  exists_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM api_tokens WHERE name='${esc_name}';" 2>/dev/null || echo 0)"
+  if [[ "$exists_cnt" -gt 0 ]]; then
+    warn "已存在名为 '${tname}' 的令牌（库中只保存哈希值，无法回显旧明文）。"
+    ask_yn "继续将重建并覆盖 '${tname}'（原密钥会立即失效），是否继续？" "Y" || return 0
+  fi
+
+  local raw_out issued_token
+  raw_out="$("$XUI_BIN" setting -getApiToken -tokenName "$tname" -tokenScope "$tscope" 2>&1 || true)"
+  issued_token="$(echo "$raw_out" | awk -F'apiToken:[ ]*' '/apiToken:/{print $2; exit}' | tr -d ' \r\n')"
+  if [[ -z "$issued_token" ]]; then
+    err "生成 API 令牌失败，CLI 返回："
+    echo "$raw_out"
+    return 1
+  fi
+
+  # 自动检测并放行当前面板端口，保证总面板能够访问
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow "${PANEL_PORT_VAL}/tcp" >/dev/null 2>&1 || true
+    info "UFW 已确保放行面板端口 TCP ${PANEL_PORT_VAL}"
+  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    firewall-cmd --permanent --add-port="${PANEL_PORT_VAL}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    info "firewalld 已确保放行面板端口 TCP ${PANEL_PORT_VAL}"
+  fi
+
+  systemctl is-active --quiet x-ui || { systemctl start x-ui; sleep 2; }
+
+  # 本机回环实测 API Bearer 鉴权是否畅通
+  local api_probe
+  api_probe="$(curl -k -sS --max-time 5 -H "Authorization: Bearer ${issued_token}" \
+    "${PANEL_SCHEME_VAL}://127.0.0.1:${PANEL_PORT_VAL}${PANEL_BASE_VAL}panel/api/server/status" 2>&1 || true)"
+  if echo "$api_probe" | grep -q '"success":true'; then
+    info "✅ 本机回环 API 鉴权测试通过 (Bearer Token 生效)"
+  else
+    warn "本机回环 API 探针未返回 success=true（若面板尚未重载可稍后手动测试），返回片段: $(echo "$api_probe" | head -c 160)"
+  fi
+
+  print_central_panel_card "$issued_token" "$tscope" "$tname"
+  echo -e "${C_YELLOW}[重要]${C_RESET} 该 API 令牌仅在此次生成时完整展示一次，请立即复制到总面板保存！"
+}
+
+revoke_api_token_by_id() {
+  [[ -f "$XUI_DB" ]] || { err "未找到数据库 ${XUI_DB}"; return 1; }
+  echo ""
+  list_existing_api_tokens || return 1
+  read -rp "请输入要删除/吊销的令牌 ID (回车取消): " tid
+  [[ -z "$tid" ]] && return 0
+  [[ "$tid" =~ ^[0-9]+$ ]] || { err "ID 必须是数字"; return 1; }
+  ask_yn "确认删除 ID=${tid} 的 API 令牌？使用该密钥的总面板会立即失联！" "N" || return 0
+  sqlite3 "$XUI_DB" "DELETE FROM api_tokens WHERE id=${tid};"
+  info "✅ 已吊销 ID=${tid} 的令牌。"
+}
+
+action_open_api() {
+  [[ -x "$XUI_BIN" ]] || { err "未安装 x-ui"; return 1; }
+  echo ""
+  echo -e "${C_BOLD}现有 API 令牌列表：${C_RESET}"
+  list_existing_api_tokens || true
+  echo ""
+  echo "  1) 开放 API 并生成密钥（输出可直接复制到总面板的地址 + API 令牌）"
+  echo "  2) 仅查看总面板接入地址参数（不重新签发密钥）"
+  echo "  3) 吊销 / 删除指定 ID 的 API 令牌"
+  echo "  0) 返回"
+  read -rp "选择 [0-3]: " sub
+  case "$sub" in
+    1) issue_central_panel_token ;;
+    2)
+      detect_panel_endpoint_info
+      print_central_panel_card "" "" ""
+      ;;
+    3) revoke_api_token_by_id ;;
+    *) return 0 ;;
+  esac
+}
+
+# ------------------------- 9. 面板账号重置 & 数据库备份/还原 -------------------------
 action_panel_tools() {
   echo ""
   echo "  1) 修改面板用户名 / 密码 / 关闭两步验证"
@@ -841,7 +1054,7 @@ action_panel_tools() {
   esac
 }
 
-# ------------------------- 9. 开启 BBR 与网络调优 -------------------------
+# ------------------------- 10. 开启 BBR 与网络调优 -------------------------
 action_enable_bbr() {
   echo ""
   local cur_cc
@@ -877,7 +1090,7 @@ EOF
   fi
 }
 
-# ------------------------- 10. 虚拟内存 Swap 管理 -------------------------
+# ------------------------- 11. 虚拟内存 Swap 管理 -------------------------
 action_manage_swap() {
   echo ""
   free -h
@@ -919,7 +1132,7 @@ action_manage_swap() {
   esac
 }
 
-# ------------------------- 11. 端口排查、DNS 与防火墙 -------------------------
+# ------------------------- 12. 端口排查、DNS 与防火墙 -------------------------
 action_network_firewall() {
   echo ""
   echo "  1) 查看当前本机监听端口占用 (ss -tulpn)"
@@ -956,7 +1169,7 @@ action_network_firewall() {
   esac
 }
 
-# ------------------------- 12. 系统更新与垃圾清理 -------------------------
+# ------------------------- 13. 系统更新与垃圾清理 -------------------------
 action_cleanup_update() {
   echo ""
   local mgr
@@ -989,7 +1202,7 @@ action_cleanup_update() {
   esac
 }
 
-# ------------------------- 13. Fail2Ban & 系统常用基础工具 -------------------------
+# ------------------------- 14. Fail2Ban & 系统常用基础工具 -------------------------
 action_security_and_tools() {
   echo ""
   echo "  1) 安装并启用 Fail2Ban (保护 SSH 防暴力破解)"
@@ -1074,19 +1287,20 @@ main_menu() {
     echo -e " ${C_BOLD}5.${C_RESET} 检查并续签全部 acme.sh 证书"
     echo -e " ${C_BOLD}6.${C_RESET} 在线诊断指定域名/端口 TLS 证书链"
     echo -e " ${C_BOLD}7.${C_RESET} ${C_YELLOW}3X-UI 常见问题一键诊断与修复 (HWID 404 / 订阅失败 / 拒连 / 自签)${C_RESET}"
-    echo -e " ${C_BOLD}8.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
+    echo -e " ${C_BOLD}8.${C_RESET} ${C_CYAN}开放 API 接入总面板 (签发 API 密钥 & 输出复制地址)${C_RESET}"
+    echo -e " ${C_BOLD}9.${C_RESET} 面板账密/端口重置 & 数据库备份/还原"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
-    echo -e " ${C_BOLD}9.${C_RESET} 开启 TCP BBR + FQ 加速"
-    echo -e " ${C_BOLD}10.${C_RESET} 虚拟内存 Swap 一键管理"
-    echo -e " ${C_BOLD}11.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
-    echo -e " ${C_BOLD}12.${C_RESET} 系统软件包更新与垃圾清理"
-    echo -e " ${C_BOLD}13.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
+    echo -e " ${C_BOLD}10.${C_RESET} 开启 TCP BBR + FQ 加速"
+    echo -e " ${C_BOLD}11.${C_RESET} 虚拟内存 Swap 一键管理"
+    echo -e " ${C_BOLD}12.${C_RESET} 端口占用排查、DNS 切换与防火墙放行"
+    echo -e " ${C_BOLD}13.${C_RESET} 系统软件包更新与垃圾清理"
+    echo -e " ${C_BOLD}14.${C_RESET} 安全防爆破 (Fail2Ban) / 时区校时 / Docker / 快捷命令"
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
     echo -e " ${C_BOLD}0.${C_RESET} 退出脚本"
     echo -e "${C_CYAN}================================================================${C_RESET}"
 
     local choice=""
-    read -rp "请输入功能序号 [0-13]: " choice
+    read -rp "请输入功能序号 [0-14]: " choice
     case "$choice" in
       1) action_install_xui; pause_menu ;;
       2) action_uninstall_xui; pause_menu ;;
@@ -1095,12 +1309,13 @@ main_menu() {
       5) action_renew_all_certs; pause_menu ;;
       6) action_diagnose_tls; pause_menu ;;
       7) action_common_fixes; pause_menu ;;
-      8) action_panel_tools; pause_menu ;;
-      9) action_enable_bbr; pause_menu ;;
-      10) action_manage_swap; pause_menu ;;
-      11) action_network_firewall; pause_menu ;;
-      12) action_cleanup_update; pause_menu ;;
-      13) action_security_and_tools; pause_menu ;;
+      8) action_open_api; pause_menu ;;
+      9) action_panel_tools; pause_menu ;;
+      10) action_enable_bbr; pause_menu ;;
+      11) action_manage_swap; pause_menu ;;
+      12) action_network_firewall; pause_menu ;;
+      13) action_cleanup_update; pause_menu ;;
+      14) action_security_and_tools; pause_menu ;;
       0) echo "已退出。"; exit 0 ;;
       *) warn "无效选项: ${choice}"; sleep 1 ;;
     esac
