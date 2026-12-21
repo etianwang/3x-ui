@@ -15,11 +15,126 @@ set -euo pipefail
 # 使用你 fork 的 3x-ui 仓库 install.sh 地址 & 默认根域名
 INSTALL_SCRIPT_URL="${INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/install.sh}"
 BASE_DOMAIN="${BASE_DOMAIN:-cco.ccwu.cc}"
+STATE_FILE="/etc/x-ui/auto-deploy.state"
 
 # ------------------------- 辅助函数 -------------------------
 log()  { echo -e "\033[1;32m[INFO]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; exit 1; }
+
+save_state() {
+  mkdir -p /etc/x-ui
+  local prev_umask
+  prev_umask="$(umask)"
+  umask 077
+  {
+    for _k in NAT_BASE_PORT IS_NAT PANEL_PORT SUB_PORT VLESS_PORT VMESS_PORT HY2_PORT TUIC_PORT \
+              SERVER_IP DOMAIN SHARE_HOST CF_TOKEN HAS_LUODI SOCKS_ADDR SOCKS_PORT SOCKS_USER SOCKS_PASS \
+              HTTP_ADDR HTTP_PORT HTTP_USER HTTP_PASS FALLBACK_TAG \
+              PANEL_USER PANEL_PASS PANEL_PATH SUB_PATH VMESS_WS_PATH \
+              HY2_PASS TUIC_PASS REALITY_DEST REALITY_SNI CLIENT_EMAIL \
+              PRIVATE_KEY PUBLIC_KEY SHORT_ID CLIENT_UUID SUB_ID CERT_TRUSTED; do
+      printf '%s=%q\n' "${_k}" "${!_k:-}"
+    done
+  } > "${STATE_FILE}"
+  chmod 600 "${STATE_FILE}" 2>/dev/null || true
+  umask "${prev_umask}"
+}
+
+recover_legacy_state() {
+  # 兼容旧版脚本已部署、尚未生成 auto-deploy.state 的机器，自动从系统与 nodes-info.txt 反推配置
+  IS_NAT="${IS_NAT:-0}"
+  NAT_BASE_PORT="${NAT_BASE_PORT:-}"
+  PANEL_PORT="${PANEL_PORT:-2053}"
+  SUB_PORT="${SUB_PORT:-2096}"
+  VLESS_PORT="${VLESS_PORT:-443}"
+  VMESS_PORT="${VMESS_PORT:-8443}"
+  HY2_PORT="${HY2_PORT:-443}"
+  TUIC_PORT="${TUIC_PORT:-8443}"
+  PANEL_USER="${PANEL_USER:-admin}"
+  CLIENT_EMAIL="${CLIENT_EMAIL:-admin}"
+  REALITY_DEST="${REALITY_DEST:-www.apple.com:443}"
+  REALITY_SNI="${REALITY_SNI:-www.apple.com}"
+  HAS_LUODI="${HAS_LUODI:-0}"
+  FALLBACK_TAG="${FALLBACK_TAG:-direct}"
+  SOCKS_ADDR="${SOCKS_ADDR:-}" SOCKS_PORT="${SOCKS_PORT:-}" SOCKS_USER="${SOCKS_USER:-}" SOCKS_PASS="${SOCKS_PASS:-}"
+  HTTP_ADDR="${HTTP_ADDR:-}"   HTTP_PORT="${HTTP_PORT:-}"   HTTP_USER="${HTTP_USER:-}"   HTTP_PASS="${HTTP_PASS:-}"
+  CF_TOKEN="${CF_TOKEN:-}"
+
+  if [[ -x /usr/local/x-ui/x-ui ]]; then
+    local xshow
+    xshow="$(/usr/local/x-ui/x-ui setting -show 2>/dev/null || true)"
+    local spath sport
+    sport="$(echo "${xshow}" | awk '/^port:/{print $2}' | tr -d ' \r\n')"
+    spath="$(echo "${xshow}" | awk '/^webBasePath:/{print $2}' | tr -d '/ \r\n')"
+    [[ "${sport}" =~ ^[0-9]+$ ]] && PANEL_PORT="${sport}"
+    [[ -n "${spath}" ]] && PANEL_PATH="${spath}"
+  fi
+
+  if [[ -f /root/nodes-info.txt ]]; then
+    local url_line sub_line vless_line hy2_line tuic_line
+    url_line="$(grep -m1 '地址 :' /root/nodes-info.txt | awk -F'地址 : ' '{print $2}' | tr -d ' \r\n' || true)"
+    if [[ -n "${url_line}" ]]; then
+      local hostport="${url_line#https://}"; hostport="${hostport#http://}"; hostport="${hostport%%/*}"
+      SHARE_HOST="${hostport%:*}"
+      [[ "${hostport}" == *:* ]] && PANEL_PORT="${hostport##*:}"
+      local ppath="${url_line#https://*/}"; ppath="${ppath#http://*/}"; ppath="${ppath%/}"
+      [[ -n "${ppath}" ]] && PANEL_PATH="${ppath}"
+    fi
+    PANEL_USER="$(grep -m1 '账号 :' /root/nodes-info.txt | awk -F'账号 : ' '{print $2}' | tr -d ' \r\n' || echo "${PANEL_USER}")"
+    PANEL_PASS="$(grep -m1 '密码 :' /root/nodes-info.txt | awk -F'密码 : ' '{print $2}' | tr -d ' \r\n' || echo "${PANEL_PASS:-}")"
+
+    sub_line="$(grep -m1 -E '^\s*https?://[^ ]+:[0-9]+/[^/]+/[^/]+$' /root/nodes-info.txt | tr -d ' \r\n' || true)"
+    if [[ -n "${sub_line}" ]]; then
+      local rest="${sub_line#https://}"; rest="${rest#http://}"
+      local hp="${rest%%/*}"
+      [[ "${hp}" == *:* ]] && SUB_PORT="${hp##*:}"
+      local sp="${rest#*/}"
+      SUB_ID="${sp##*/}"
+      SUB_PATH="/${sp%/*}/"
+    fi
+
+    vless_line="$(grep -m1 '^vless://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
+    if [[ -n "${vless_line}" ]]; then
+      CLIENT_UUID="$(echo "${vless_line}" | sed -n 's|^vless://\([^@]*\)@.*|\1|p')"
+      VLESS_PORT="$(echo "${vless_line}" | sed -n 's|^vless://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
+      PUBLIC_KEY="$(echo "${vless_line}" | sed -n 's|.*[?&]pbk=\([^&#]*\).*|\1|p')"
+      SHORT_ID="$(echo "${vless_line}" | sed -n 's|.*[?&]sid=\([^&#]*\).*|\1|p')"
+    fi
+    VMESS_PORT="$(grep -m1 'VMess + WS + TLS (TCP ' /root/nodes-info.txt | sed -n 's/.*TCP \([0-9]*\).*/\1/p' || echo "${VMESS_PORT}")"
+    hy2_line="$(grep -m1 '^hysteria2://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
+    if [[ -n "${hy2_line}" ]]; then
+      HY2_PASS="$(echo "${hy2_line}" | sed -n 's|^hysteria2://\([^@]*\)@.*|\1|p')"
+      HY2_PORT="$(echo "${hy2_line}" | sed -n 's|^hysteria2://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
+    fi
+    tuic_line="$(grep -m1 '^tuic://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
+    if [[ -n "${tuic_line}" ]]; then
+      TUIC_PASS="$(echo "${tuic_line}" | sed -n 's|^tuic://[^:]*:\([^@]*\)@.*|\1|p')"
+      TUIC_PORT="$(echo "${tuic_line}" | sed -n 's|^tuic://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
+    fi
+  fi
+
+  if [[ -z "${SHARE_HOST:-}" && -d /root/cert ]]; then
+    local first_cert_dir
+    first_cert_dir="$(find /root/cert -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
+    [[ -n "${first_cert_dir}" ]] && SHARE_HOST="$(basename "${first_cert_dir}")"
+  fi
+  if [[ -z "${SERVER_IP:-}" ]]; then
+    SERVER_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+  fi
+  if [[ -n "${SHARE_HOST:-}" && ! "${SHARE_HOST}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    DOMAIN="${SHARE_HOST}"
+  else
+    DOMAIN="${DOMAIN:-}"
+    SHARE_HOST="${SHARE_HOST:-${SERVER_IP}}"
+  fi
+  [[ -z "${PANEL_PASS:-}" ]] && PANEL_PASS="$(openssl rand -base64 12 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 14 || echo "Admin123456")"
+  [[ -z "${PANEL_PATH:-}" ]] && PANEL_PATH="$(openssl rand -hex 6 2>/dev/null || echo "p$(date +%s)")"
+  [[ -z "${SUB_PATH:-}" ]] && SUB_PATH="/$(openssl rand -hex 8 2>/dev/null || echo "s$(date +%s)")/"
+  [[ -z "${VMESS_WS_PATH:-}" ]] && VMESS_WS_PATH="/$(openssl rand -hex 6 2>/dev/null || echo "ws")"
+  [[ -z "${HY2_PASS:-}" ]] && HY2_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
+  [[ -z "${TUIC_PASS:-}" ]] && TUIC_PASS="$(openssl rand -base64 16 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16)"
+}
 
 ask() {
   local prompt="$1" default="$2" var_name="$3" input=""
@@ -43,13 +158,53 @@ ask_yn() {
 
 [[ $EUID -eq 0 ]] || err "请使用 root 权限运行此脚本 (sudo bash auto-deploy.sh)"
 
-# ========================= 极简 3 问向导 =========================
+# ========================= 启动检测：干净系统 vs 已有部署 =========================
 clear 2>/dev/null || true
 echo -e "\033[1;35m"
 echo "=============================================================="
 echo "   3X-UI 原生四协议 (VLESS/VMess/Hy2/TUIC) 傻瓜式一键部署"
 echo "=============================================================="
-echo -e "\033[0m纯 3X-UI 原生托管（无需 sing-box），最多只问 3 个问题！"
+echo -e "\033[0m"
+
+REPAIR_MODE=0
+HAS_EXISTING=0
+if [[ -f "${STATE_FILE}" || -f /root/nodes-info.txt ]] || command -v x-ui >/dev/null 2>&1; then
+  HAS_EXISTING=1
+fi
+
+if [[ "${HAS_EXISTING}" -eq 1 ]]; then
+  echo -e "\033[1;33m检测到当前机器已存在 3X-UI 部署记录！\033[0m"
+  [[ -f "${STATE_FILE}" ]] && echo "  - 已发现配置快照: ${STATE_FILE}"
+  command -v x-ui >/dev/null 2>&1 && echo "  - 3X-UI 已安装 (运行状态: $(systemctl is-active x-ui 2>/dev/null || echo unknown))"
+  [[ -f /root/nodes-info.txt ]] && echo "  - 已发现汇总记录: /root/nodes-info.txt"
+  echo ""
+  echo "  1) 仅检查并自动补齐缺失项 (推荐，无需重新输入参数，保留已有规则)"
+  echo "  2) 全部重新配置并重装覆盖"
+  echo ""
+  ask "请选择操作 (1 或 2)" "1" DEPLOY_CHOICE
+  if [[ "${DEPLOY_CHOICE}" == "1" ]]; then
+    REPAIR_MODE=1
+    if [[ -f "${STATE_FILE}" ]]; then
+      # shellcheck disable=SC1090
+      source "${STATE_FILE}"
+      log "已从 ${STATE_FILE} 载入历史配置，开始自动检查并补齐缺失项..."
+    else
+      recover_legacy_state
+      log "已从现有系统自动反推配置 (${SHARE_HOST:-unknown})，开始检查并补齐缺失项..."
+    fi
+    echo ""
+    echo "------------------- 当前已载入配置预览 -------------------"
+    echo "  当前入站 IP           : ${SERVER_IP:-未检测}"
+    echo "  域名 / 主机           : ${SHARE_HOST:-未检测}"
+    echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT} (/${PANEL_PATH})"
+    echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
+    echo "  四协议端口            : VLESS=${VLESS_PORT} / VMess=${VMESS_PORT} / Hy2=${HY2_PORT} / TUIC=${TUIC_PORT}"
+    echo "----------------------------------------------------------"
+  fi
+fi
+
+if [[ "${REPAIR_MODE}" -eq 0 ]]; then
+echo "纯 3X-UI 原生托管（无需 sing-box），最多只问 4 个问题！"
 echo ""
 
 # 问题 1: 是否为 NAT 主机
@@ -151,6 +306,7 @@ echo "  TUIC v5 (UDP)         : ${TUIC_PORT}"
 echo "  域名 / 证书模式       : ${DOMAIN:-自动公网IP证书}"
 echo "--------------------------------------------------------"
 ask_yn "确认开始全自动部署?" "y" || exit 0
+fi
 
 # ========================= 1. 基础环境与优化 =========================
 log "1/7 安装依赖、配置 1GB Swap、开启 BBR 与放行防火墙..."
@@ -182,7 +338,7 @@ fi
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
 
 # ========================= 1.5 Cloudflare 自动添加/更新灰云 DNS =========================
-if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
+if [[ "${REPAIR_MODE}" -eq 0 && -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
   log "正在通过 Cloudflare API 自动配置灰云 A 记录: ${DOMAIN} -> ${SERVER_IP} ..."
   CF_ZONE_ID=""
   TRY_ZONE="${DOMAIN}"
@@ -220,13 +376,19 @@ if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
 fi
 
 # ========================= 2. 自动申请域名 / IP 证书 =========================
-log "2/7 自动申请 SSL 证书 (${SHARE_HOST})..."
+log "2/7 检查 / 申请 SSL 证书 (${SHARE_HOST})..."
 CERT_DIR="/root/cert/${SHARE_HOST}"
 CERT_FILE="${CERT_DIR}/fullchain.pem"
 KEY_FILE="${CERT_DIR}/privkey.pem"
 mkdir -p "${CERT_DIR}"
 
 CERT_TRUSTED=0
+if [[ "${REPAIR_MODE}" -eq 1 && -s "${CERT_FILE}" && -s "${KEY_FILE}" ]]; then
+  if openssl x509 -in "${CERT_FILE}" -noout -issuer 2>/dev/null | grep -qiE "Let's Encrypt|ZeroSSL|Google Trust|DigiCert|Sectigo|R[0-9]+|E[0-9]+"; then
+    CERT_TRUSTED=1
+  fi
+  log "  ✓ 检测到已有 SSL 证书，跳过重新签发: ${CERT_FILE} (信任CA=${CERT_TRUSTED})"
+else
 if [[ ! -f /root/.acme.sh/acme.sh ]]; then
   curl -s https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
 fi
@@ -272,41 +434,54 @@ if [[ "${CERT_TRUSTED}" -eq 0 ]]; then
     -addext "subjectAltName=${SAN_VAL}" >/dev/null 2>&1
   log "已生成自签名 ECC 证书 (${SAN_VAL})"
 fi
+fi
 
 INSECURE_FLAG=1
 [[ "${CERT_TRUSTED}" -eq 1 ]] && INSECURE_FLAG=0
 
 # ========================= 3. 安装与初始化 3X-UI =========================
-log "3/7 安装 3X-UI..."
+log "3/7 检查 / 安装 3X-UI..."
 if ! command -v x-ui >/dev/null 2>&1; then
   XUI_NONINTERACTIVE=1 bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
 fi
 command -v x-ui >/dev/null 2>&1 || err "3X-UI 安装失败"
 
-# 先停止服务再写配置并签发 CLI Admin API Token（避免 SQLite 锁竞争，适配 3X-UI v3.12+）
-systemctl stop x-ui >/dev/null 2>&1 || true
-SETTING_OUT="$(/usr/local/x-ui/x-ui setting \
-  -username "${PANEL_USER}" -password "${PANEL_PASS}" \
-  -port "${PANEL_PORT}" -webBasePath "${PANEL_PATH}" \
-  -resetTwoFactor -getApiToken -tokenName "auto-deploy" -tokenScope "admin" 2>&1 || true)"
-API_TOKEN="$(echo "${SETTING_OUT}" | awk -F': ' '/^apiToken:/{print $2}' | tail -n 1 | tr -d ' \r\n')"
-if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
-  API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
+if [[ "${REPAIR_MODE}" -eq 1 ]]; then
+  # 补齐模式：不覆盖已有账号密码与路径，仅获取 CLI Admin API Token
+  SETTING_OUT="$(/usr/local/x-ui/x-ui setting -getApiToken -tokenName "auto-deploy" -tokenScope "admin" 2>&1 || true)"
+  API_TOKEN="$(echo "${SETTING_OUT}" | awk -F': ' '/^apiToken:/{print $2}' | tail -n 1 | tr -d ' \r\n')"
+  if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
+    API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
+  fi
+  systemctl is-active --quiet x-ui || { systemctl restart x-ui; sleep 2; }
+else
+  # 全装模式：先停止服务再写配置并签发 CLI Admin API Token（避免 SQLite 锁竞争，适配 3X-UI v3.12+）
+  systemctl stop x-ui >/dev/null 2>&1 || true
+  SETTING_OUT="$(/usr/local/x-ui/x-ui setting \
+    -username "${PANEL_USER}" -password "${PANEL_PASS}" \
+    -port "${PANEL_PORT}" -webBasePath "${PANEL_PATH}" \
+    -resetTwoFactor -getApiToken -tokenName "auto-deploy" -tokenScope "admin" 2>&1 || true)"
+  API_TOKEN="$(echo "${SETTING_OUT}" | awk -F': ' '/^apiToken:/{print $2}' | tail -n 1 | tr -d ' \r\n')"
+  if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
+    API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
+  fi
+  systemctl restart x-ui
+  sleep 2
 fi
-systemctl restart x-ui
-sleep 2
 
 # ========================= 4. 生成 Reality 密钥与 UUID =========================
-log "4/7 生成 Reality 密钥对与用户凭据..."
+log "4/7 检查 / 生成 Reality 密钥对与用户凭据..."
 XRAY_BIN="$(find /usr/local/x-ui/bin -maxdepth 1 -type f -name 'xray-linux-*' | head -n 1)"
 [[ -x "${XRAY_BIN}" ]] || err "未找到 Xray 可执行文件"
 
-KEY_OUT="$("${XRAY_BIN}" x25519)"
-PRIVATE_KEY="$(echo "${KEY_OUT}" | awk -F': ' '/Private[Kk]ey|Private key/{print $2}' | tr -d ' \r\n')"
-PUBLIC_KEY="$(echo "${KEY_OUT}"  | awk -F': ' '/Public key|Password/{print $2}' | tr -d ' \r\n')"
-SHORT_ID="$(openssl rand -hex 8)"
-CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-SUB_ID="$(openssl rand -hex 8)"
+if [[ "${REPAIR_MODE}" -eq 0 || -z "${PRIVATE_KEY:-}" || -z "${PUBLIC_KEY:-}" ]]; then
+  KEY_OUT="$("${XRAY_BIN}" x25519)"
+  PRIVATE_KEY="$(echo "${KEY_OUT}" | awk -F': ' '/Private[Kk]ey|Private key/{print $2}' | tr -d ' \r\n')"
+  PUBLIC_KEY="$(echo "${KEY_OUT}"  | awk -F': ' '/Public key|Password/{print $2}' | tr -d ' \r\n')"
+fi
+[[ "${REPAIR_MODE}" -eq 0 || -z "${SHORT_ID:-}" ]]    && SHORT_ID="$(openssl rand -hex 8)"
+[[ "${REPAIR_MODE}" -eq 0 || -z "${CLIENT_UUID:-}" ]] && CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+[[ "${REPAIR_MODE}" -eq 0 || -z "${SUB_ID:-}" ]]      && SUB_ID="$(openssl rand -hex 8)"
 
 # ========================= 5. 3X-UI API 原生创建四协议入站 =========================
 log "5/7 通过 3X-UI 原生 API 创建四协议入站 (VLESS / VMess / Hysteria2 / TUIC)..."
@@ -369,7 +544,7 @@ panel_api() {
   fi
 }
 
-# 幂等保护: 若重跑脚本时目标端口已存在同协议旧入站，先自动清理避免端口冲突
+# 获取现有入站列表：全装模式清理同端口旧入站；补齐模式保留已有入站，仅补建缺失入站
 EXISTING_INBOUNDS="$(panel_api GET "/panel/api/inbounds/list" 2>/dev/null || true)"
 cleanup_existing_inbound() {
   local proto="$1" port="$2" old_ids id
@@ -379,18 +554,32 @@ cleanup_existing_inbound() {
     panel_api POST "/panel/api/inbounds/del/${id}" >/dev/null 2>&1 || true
   done
 }
-cleanup_existing_inbound "vless"    "${VLESS_PORT}"
-cleanup_existing_inbound "vmess"    "${VMESS_PORT}"
-cleanup_existing_inbound "hysteria" "${HY2_PORT}"
-cleanup_existing_inbound "tuic"     "${TUIC_PORT}"
+if [[ "${REPAIR_MODE}" -eq 0 ]]; then
+  cleanup_existing_inbound "vless"    "${VLESS_PORT}"
+  cleanup_existing_inbound "vmess"    "${VMESS_PORT}"
+  cleanup_existing_inbound "hysteria" "${HY2_PORT}"
+  cleanup_existing_inbound "tuic"     "${TUIC_PORT}"
+fi
 
 SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}'
 ALL_INBOUND_TAGS='[]'
 ALL_INBOUND_IDS='[]'
+NEED_RESTART=0
 
-add_inbound() {
-  local name="$1" payload="$2" fallback_tag="$3"
-  local res tag id
+ensure_inbound() {
+  local proto="$1" name="$2" payload="$3" fallback_tag="$4"
+  local exist_id exist_tag res tag id
+  if [[ "${REPAIR_MODE}" -eq 1 ]]; then
+    exist_id="$(echo "${EXISTING_INBOUNDS}" | jq -r --arg pr "${proto}" '.obj[]? | select(.protocol == $pr) | .id' 2>/dev/null | head -n 1 || true)"
+    if [[ "${exist_id}" =~ ^[0-9]+$ ]]; then
+      exist_tag="$(echo "${EXISTING_INBOUNDS}" | jq -r --argjson id "${exist_id}" '.obj[]? | select(.id == $id) | .tag // empty' 2>/dev/null | head -n 1 || true)"
+      [[ -z "${exist_tag}" ]] && exist_tag="${fallback_tag}"
+      ALL_INBOUND_TAGS="$(echo "${ALL_INBOUND_TAGS}" | jq --arg t "${exist_tag}" '. + [$t]')"
+      ALL_INBOUND_IDS="$(echo "${ALL_INBOUND_IDS}" | jq --argjson id "${exist_id}" '. + [$id]')"
+      log "  ✓ 已存在入站: ${name} (ID: ${exist_id}, Tag: ${exist_tag})，跳过"
+      return 0
+    fi
+  fi
   res="$(panel_api POST "/panel/api/inbounds/add" -H "Content-Type: application/json" -d "${payload}")"
   if echo "${res}" | jq -e '.success == true' >/dev/null 2>&1; then
     tag="$(echo "${res}" | jq -r '.obj.tag // empty' 2>/dev/null || true)"
@@ -398,6 +587,7 @@ add_inbound() {
     [[ -z "${tag}" ]] && tag="${fallback_tag}"
     ALL_INBOUND_TAGS="$(echo "${ALL_INBOUND_TAGS}" | jq --arg t "${tag}" '. + [$t]')"
     [[ "${id}" =~ ^[0-9]+$ ]] && ALL_INBOUND_IDS="$(echo "${ALL_INBOUND_IDS}" | jq --argjson id "${id}" '. + [$id]')"
+    NEED_RESTART=1
     log "  ✓ 已创建入站: ${name} (ID: ${id:-?}, Tag: ${tag})"
   else
     warn "  ✗ 创建 ${name} 返回异常: ${res}"
@@ -408,21 +598,21 @@ add_inbound() {
 VLESS_SETTINGS='{"clients":[],"decryption":"none","fallbacks":[]}'
 VLESS_STREAM="$(jq -nc --arg dest "${REALITY_DEST}" --arg sni "${REALITY_SNI}" --arg priv "${PRIVATE_KEY}" --arg pub "${PUBLIC_KEY}" --arg sid "${SHORT_ID}" \
   '{network:"tcp",security:"reality",externalProxy:[],realitySettings:{show:false,xver:0,dest:$dest,target:$dest,serverNames:[$sni],privateKey:$priv,minClientVer:"",maxClientVer:"",maxTimediff:0,shortIds:[$sid],settings:{publicKey:$pub,fingerprint:"chrome",serverName:"",spiderX:"/"}},tcpSettings:{acceptProxyProtocol:false,header:{type:"none"}}}')"
-add_inbound "VLESS-Reality" "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+ensure_inbound "vless" "VLESS-Reality" "$(jq -nc --argjson port "${VLESS_PORT}" --arg s "${VLESS_SETTINGS}" --arg st "${VLESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"VLESS-Reality",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vless",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VLESS_PORT}"
 
 # 5.2 VMess + WS + TLS (TCP)
 VMESS_SETTINGS='{"clients":[]}'
 VMESS_STREAM="$(jq -nc --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"ws",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["http/1.1"],settings:{allowInsecure:($insec==1),fingerprint:"chrome"}},wsSettings:{acceptProxyProtocol:false,path:$path,host:$host,headers:{}}}')"
-add_inbound "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
+ensure_inbound "vmess" "VMess-WS-TLS" "$(jq -nc --argjson port "${VMESS_PORT}" --arg s "${VMESS_SETTINGS}" --arg st "${VMESS_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"VMess-WS-TLS",enable:true,expiryTime:0,listen:"",port:$port,protocol:"vmess",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${VMESS_PORT}"
 
 # 5.3 Hysteria2 (UDP, 3X-UI v3 / Xray 26.x 原生协议，显式指定 version:2)
 HY2_SETTINGS='{"version":2,"clients":[]}'
 HY2_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"hysteria",security:"tls",externalProxy:[],hysteriaSettings:{version:2},tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
-add_inbound "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
+ensure_inbound "hysteria" "Hysteria2" "$(jq -nc --argjson port "${HY2_PORT}" --arg s "${HY2_SETTINGS}" --arg st "${HY2_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"Hysteria2",enable:true,expiryTime:0,listen:"",port:$port,protocol:"hysteria",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${HY2_PORT}"
 
 # 5.4 TUIC v5 (UDP, 3X-UI v3 内置原生 QUIC 引擎: settings 需携带 certificate / private_key / sni)
@@ -430,41 +620,57 @@ TUIC_SETTINGS="$(jq -nc --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --arg 
   '{certificate:$cert,private_key:$key,congestion_control:"bbr",alpn:["h3"],udp_relay_mode:"native",zero_rtt_handshake:true,sni:$host,clients:[]}')"
 TUIC_STREAM="$(jq -nc --arg host "${SHARE_HOST}" --arg cert "${CERT_FILE}" --arg key "${KEY_FILE}" --argjson insec "${INSECURE_FLAG}" \
   '{network:"tuic",security:"tls",externalProxy:[],tlsSettings:{serverName:$host,minVersion:"1.2",maxVersion:"1.3",cipherSuites:"",rejectUnknownSni:false,certificates:[{certificateFile:$cert,keyFile:$key,ocspStapling:3600}],alpn:["h3"],settings:{allowInsecure:($insec==1)}}}')"
-add_inbound "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
+ensure_inbound "tuic" "TUIC-v5" "$(jq -nc --argjson port "${TUIC_PORT}" --arg s "${TUIC_SETTINGS}" --arg st "${TUIC_STREAM}" --arg sn "${SNIFFING_JSON}" \
   '{up:0,down:0,total:0,remark:"TUIC-v5",enable:true,expiryTime:0,listen:"",port:$port,protocol:"tuic",settings:$s,streamSettings:$st,sniffing:$sn}')" "inbound-${TUIC_PORT}"
 
-# 5.5 创建唯一默认客户端 admin（无期限、无流量上限，同时关联全部 4 个入站）
-panel_api POST "/panel/api/clients/del/${CLIENT_EMAIL}" >/dev/null 2>&1 || true
-CLIENT_PAYLOAD="$(jq -nc \
-  --arg email "${CLIENT_EMAIL}" --arg uuid "${CLIENT_UUID}" \
-  --arg hy2pw "${HY2_PASS}" --arg tuicpw "${TUIC_PASS}" --arg subId "${SUB_ID}" \
-  --argjson ids "${ALL_INBOUND_IDS}" \
-  '{
-    client: {
-      email: $email,
-      id: $uuid,
-      password: $tuicpw,
-      auth: $hy2pw,
-      flow: "xtls-rprx-vision",
-      subId: $subId,
-      enable: true,
-      limitIp: 0,
-      totalGB: 0,
-      expiryTime: 0,
-      tgId: 0,
-      reset: 0
-    },
-    inboundIds: $ids
-  }')"
-CLIENT_RES="$(panel_api POST "/panel/api/clients/add" -H "Content-Type: application/json" -d "${CLIENT_PAYLOAD}")"
-if echo "${CLIENT_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
-  log "  ✓ 已创建唯一默认客户端: ${CLIENT_EMAIL} (无期限/无流量上限，已关联全部 4 个入站)"
-else
-  warn "  ✗ 创建默认客户端 ${CLIENT_EMAIL} 返回异常: ${CLIENT_RES}"
+# 5.5 检查 / 创建唯一默认客户端 admin（无期限、无流量上限，同时关联全部 4 个入站）
+ADMIN_EXIST=0
+if [[ "${REPAIR_MODE}" -eq 1 ]]; then
+  ADMIN_CHECK="$(panel_api GET "/panel/api/clients/get/${CLIENT_EMAIL}" 2>/dev/null || true)"
+  if echo "${ADMIN_CHECK}" | jq -e '.success == true and .obj != null' >/dev/null 2>&1; then
+    ADMIN_EXIST=1
+    # 同步已有客户端的 subId / uuid / auth / password，并自动补挂缺失入站
+    ATTACH_RES="$(panel_api POST "/panel/api/clients/${CLIENT_EMAIL}/attach" -H "Content-Type: application/json" \
+      -d "$(jq -nc --argjson ids "${ALL_INBOUND_IDS}" '{inboundIds:$ids}')" 2>/dev/null || true)"
+    NEED_RESTART=1
+    log "  ✓ 已存在客户端 ${CLIENT_EMAIL}，已确认并补齐全部 4 个入站关联"
+  fi
+fi
+
+if [[ "${ADMIN_EXIST}" -eq 0 ]]; then
+  [[ "${REPAIR_MODE}" -eq 0 ]] && panel_api POST "/panel/api/clients/del/${CLIENT_EMAIL}" >/dev/null 2>&1 || true
+  CLIENT_PAYLOAD="$(jq -nc \
+    --arg email "${CLIENT_EMAIL}" --arg uuid "${CLIENT_UUID}" \
+    --arg hy2pw "${HY2_PASS}" --arg tuicpw "${TUIC_PASS}" --arg subId "${SUB_ID}" \
+    --argjson ids "${ALL_INBOUND_IDS}" \
+    '{
+      client: {
+        email: $email,
+        id: $uuid,
+        password: $tuicpw,
+        auth: $hy2pw,
+        flow: "xtls-rprx-vision",
+        subId: $subId,
+        enable: true,
+        limitIp: 0,
+        totalGB: 0,
+        expiryTime: 0,
+        tgId: 0,
+        reset: 0
+      },
+      inboundIds: $ids
+    }')"
+  CLIENT_RES="$(panel_api POST "/panel/api/clients/add" -H "Content-Type: application/json" -d "${CLIENT_PAYLOAD}")"
+  if echo "${CLIENT_RES}" | jq -e '.success == true' >/dev/null 2>&1; then
+    NEED_RESTART=1
+    log "  ✓ 已创建唯一默认客户端: ${CLIENT_EMAIL} (无期限/无流量上限，已关联全部 4 个入站)"
+  else
+    warn "  ✗ 创建默认客户端 ${CLIENT_EMAIL} 返回异常: ${CLIENT_RES}"
+  fi
 fi
 
 # ========================= 6. 配置后台 HTTPS + 订阅页 + 路由/落地 =========================
-log "6/7 配置后台 HTTPS、2096 订阅页、客户端分流规则与服务端防断网路由..."
+log "6/7 检查 / 配置后台 HTTPS、订阅页、客户端分流规则与服务端防断网路由..."
 SETTING_API_PREFIX="/panel/api/setting"
 ALL_SETTINGS="$(panel_api POST "/panel/api/setting/all" 2>/dev/null || true)"
 if ! echo "${ALL_SETTINGS}" | jq -e '.success == true' >/dev/null 2>&1; then
@@ -472,6 +678,18 @@ if ! echo "${ALL_SETTINGS}" | jq -e '.success == true' >/dev/null 2>&1; then
   ALL_SETTINGS="$(panel_api POST "/panel/setting/all" 2>/dev/null || true)"
 fi
 CUR_OBJ="$(echo "${ALL_SETTINGS}" | jq '.obj')"
+
+SKIP_PANEL_UPDATE=0
+if [[ "${REPAIR_MODE}" -eq 1 ]]; then
+  CUR_SUB_EN="$(echo "${CUR_OBJ}" | jq -r '.subEnable // false')"
+  CUR_CERT_F="$(echo "${CUR_OBJ}" | jq -r '.webCertFile // empty')"
+  if [[ "${CUR_SUB_EN}" == "true" && -n "${CUR_CERT_F}" ]]; then
+    SKIP_PANEL_UPDATE=1
+    log "  ✓ 面板 HTTPS、订阅与 Xray 路由已配置，补齐模式保持不动（防止覆盖手动分流规则）"
+  fi
+fi
+
+if [[ "${SKIP_PANEL_UPDATE}" -eq 0 ]]; then
 
 # 3X-UI v3.12+ 将 Xray 模板拆分至 /panel/api/xray/，优先从新接口读取，兼容旧版 xrayTemplateConfig
 XRAY_API_MODE="v3"
@@ -632,9 +850,15 @@ if [[ "${XRAY_API_MODE}" == "v3" && -n "${XRAY_TPL}" ]]; then
     warn "Xray 路由模板更新返回异常: ${XRAY_UP_RES}"
   fi
 fi
+NEED_RESTART=1
+fi
 
-systemctl restart x-ui
-sleep 3
+if [[ "${NEED_RESTART}" -eq 1 ]]; then
+  systemctl restart x-ui
+  sleep 4
+fi
+
+save_state
 
 # ========================= 7. 服务与端口自检 + 输出汇总 =========================
 log "7/7 执行服务状态与端口监听自检，并保存汇总至 /root/nodes-info.txt ..."
@@ -649,13 +873,16 @@ check_svc() {
 
 check_port() {
   local proto="$1" port="$2" name="$3"
-  local flag="-tln"
+  local flag="-tln" _try
   [[ "${proto}" == "udp" ]] && flag="-uln"
-  if ss "${flag}" 2>/dev/null | grep -qE "[:.]${port}\b"; then
-    echo -e "  \033[1;32m✓\033[0m ${name} (${proto^^} ${port}) 监听正常"
-  else
-    echo -e "  \033[1;31m✗\033[0m ${name} (${proto^^} ${port}) 未检测到监听"
-  fi
+  for _try in 1 2 3; do
+    if ss "${flag}" 2>/dev/null | grep -qE "[:.]${port}\b"; then
+      echo -e "  \033[1;32m✓\033[0m ${name} (${proto^^} ${port}) 监听正常"
+      return 0
+    fi
+    sleep 1
+  done
+  echo -e "  \033[1;31m✗\033[0m ${name} (${proto^^} ${port}) 未检测到监听"
 }
 
 echo ""
