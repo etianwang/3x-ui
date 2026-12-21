@@ -450,18 +450,20 @@ ensure_acme_installed() {
 
   # 自动修复历史遗留的无效注册邮箱（.localdomain / localhost / example.com 会导致 Let's Encrypt 报 400 invalidContact）
   local acct_conf="/root/.acme.sh/account.conf"
+  local ca_dir="/root/.acme.sh/ca/acme-v02.api.letsencrypt.org/directory"
   if [[ -f "$acct_conf" ]] && grep -qE "ACCOUNT_EMAIL=.*(localhost|localdomain|example\.com|\.invalid|@local)" "$acct_conf" 2>/dev/null; then
     warn "检测到 acme.sh 账户配置了无效联系邮箱（会被 Let's Encrypt 拒绝），正在自动清理修复..."
     sed -i '/^ACCOUNT_EMAIL=/d' "$acct_conf"
     [[ -n "$acct_email" ]] && echo "ACCOUNT_EMAIL='${acct_email}'" >> "$acct_conf"
-    # 若上次因邮箱无效导致未注册成功（无 ACCOUNT_URL），清掉残余 ca.conf 以便重新注册
-    local ca_dir="/root/.acme.sh/ca/acme-v02.api.letsencrypt.org/directory"
-    if [[ -f "${ca_dir}/ca.conf" ]] && ! grep -q "ACCOUNT_URL=" "${ca_dir}/ca.conf" 2>/dev/null; then
+    if [[ -f "${ca_dir}/ca.conf" ]] && ( ! grep -q "ACCOUNT_URL=" "${ca_dir}/ca.conf" 2>/dev/null || grep -qE "localhost|localdomain|example\.com" "${ca_dir}/ca.conf" 2>/dev/null ); then
       rm -f "${ca_dir}/ca.conf" "${ca_dir}/account.json" 2>/dev/null || true
     fi
   fi
 
   "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+  if [[ -n "$acct_email" && ! -f "${ca_dir}/ca.conf" ]]; then
+    "$ACME_BIN" --register-account -m "$acct_email" --server letsencrypt >/dev/null 2>&1 || true
+  fi
 }
 
 action_fix_domain_cert() {
@@ -509,9 +511,9 @@ action_fix_domain_cert() {
       read -rp "检测到已有 CF API Token，直接回车复用或粘贴新的: " input_tok
       cf_token="${input_tok:-$cf_token}"
     else
-      read -rsp "请输入 Cloudflare API Token (Zone DNS Edit 权限): " cf_token
-      echo ""
+      read -rp "请输入 Cloudflare API Token (明码显示，Zone DNS Edit 权限): " cf_token
     fi
+    cf_token="$(echo "$cf_token" | tr -d ' \r\n')"
     if [[ -z "$cf_token" ]]; then
       err "Cloudflare Token 不能为空。"
       return 1
