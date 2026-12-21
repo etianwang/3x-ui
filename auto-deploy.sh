@@ -21,6 +21,7 @@ STATE_FILE="/etc/x-ui/auto-deploy.state"
 log()  { echo -e "\033[1;32m[INFO]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; exit 1; }
+trap 'echo -e "\033[1;31m[ERR ]\033[0m 脚本在第 ${LINENO} 行异常退出 (code=$?): ${BASH_COMMAND}" >&2' ERR
 
 save_state() {
   mkdir -p /etc/x-ui
@@ -62,33 +63,34 @@ recover_legacy_state() {
   CF_TOKEN="${CF_TOKEN:-}"
 
   if [[ -x /usr/local/x-ui/x-ui ]]; then
-    local xshow
+    local xshow="" spath="" sport=""
     xshow="$(/usr/local/x-ui/x-ui setting -show 2>/dev/null || true)"
-    local spath sport
-    sport="$(echo "${xshow}" | awk '/^port:/{print $2}' | tr -d ' \r\n')"
-    spath="$(echo "${xshow}" | awk '/^webBasePath:/{print $2}' | tr -d '/ \r\n')"
-    [[ "${sport}" =~ ^[0-9]+$ ]] && PANEL_PORT="${sport}"
-    [[ -n "${spath}" ]] && PANEL_PATH="${spath}"
+    sport="$(echo "${xshow}" | awk '/^port:/{print $2}' | tr -d ' \r\n' || true)"
+    spath="$(echo "${xshow}" | awk '/^webBasePath:/{print $2}' | tr -d '/ \r\n' || true)"
+    if [[ "${sport}" =~ ^[0-9]+$ ]]; then PANEL_PORT="${sport}"; fi
+    if [[ -n "${spath}" ]]; then PANEL_PATH="${spath}"; fi
   fi
 
   if [[ -f /root/nodes-info.txt ]]; then
-    local url_line sub_line vless_line hy2_line tuic_line
+    local url_line="" sub_line="" vless_line="" hy2_line="" tuic_line="" tmp_val=""
     url_line="$(grep -m1 '地址 :' /root/nodes-info.txt | awk -F'地址 : ' '{print $2}' | tr -d ' \r\n' || true)"
     if [[ -n "${url_line}" ]]; then
       local hostport="${url_line#https://}"; hostport="${hostport#http://}"; hostport="${hostport%%/*}"
       SHARE_HOST="${hostport%:*}"
-      [[ "${hostport}" == *:* ]] && PANEL_PORT="${hostport##*:}"
+      if [[ "${hostport}" == *:* ]]; then PANEL_PORT="${hostport##*:}"; fi
       local ppath="${url_line#https://*/}"; ppath="${ppath#http://*/}"; ppath="${ppath%/}"
-      [[ -n "${ppath}" ]] && PANEL_PATH="${ppath}"
+      if [[ -n "${ppath}" ]]; then PANEL_PATH="${ppath}"; fi
     fi
-    PANEL_USER="$(grep -m1 '账号 :' /root/nodes-info.txt | awk -F'账号 : ' '{print $2}' | tr -d ' \r\n' || echo "${PANEL_USER}")"
-    PANEL_PASS="$(grep -m1 '密码 :' /root/nodes-info.txt | awk -F'密码 : ' '{print $2}' | tr -d ' \r\n' || echo "${PANEL_PASS:-}")"
+    tmp_val="$(grep -m1 '账号 :' /root/nodes-info.txt | awk -F'账号 : ' '{print $2}' | tr -d ' \r\n' || true)"
+    if [[ -n "${tmp_val}" ]]; then PANEL_USER="${tmp_val}"; fi
+    tmp_val="$(grep -m1 '密码 :' /root/nodes-info.txt | awk -F'密码 : ' '{print $2}' | tr -d ' \r\n' || true)"
+    if [[ -n "${tmp_val}" ]]; then PANEL_PASS="${tmp_val}"; fi
 
     sub_line="$(grep -m1 -E '^\s*https?://[^ ]+:[0-9]+/[^/]+/[^/]+$' /root/nodes-info.txt | tr -d ' \r\n' || true)"
     if [[ -n "${sub_line}" ]]; then
       local rest="${sub_line#https://}"; rest="${rest#http://}"
       local hp="${rest%%/*}"
-      [[ "${hp}" == *:* ]] && SUB_PORT="${hp##*:}"
+      if [[ "${hp}" == *:* ]]; then SUB_PORT="${hp##*:}"; fi
       local sp="${rest#*/}"
       SUB_ID="${sp##*/}"
       SUB_PATH="/${sp%/*}/"
@@ -96,28 +98,32 @@ recover_legacy_state() {
 
     vless_line="$(grep -m1 '^vless://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
     if [[ -n "${vless_line}" ]]; then
-      CLIENT_UUID="$(echo "${vless_line}" | sed -n 's|^vless://\([^@]*\)@.*|\1|p')"
-      VLESS_PORT="$(echo "${vless_line}" | sed -n 's|^vless://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
-      PUBLIC_KEY="$(echo "${vless_line}" | sed -n 's|.*[?&]pbk=\([^&#]*\).*|\1|p')"
-      SHORT_ID="$(echo "${vless_line}" | sed -n 's|.*[?&]sid=\([^&#]*\).*|\1|p')"
+      CLIENT_UUID="$(echo "${vless_line}" | sed -n 's|^vless://\([^@]*\)@.*|\1|p' || true)"
+      tmp_val="$(echo "${vless_line}" | sed -n 's|^vless://[^@]*@[^:]*:\([0-9]*\).*|\1|p' || true)"
+      if [[ "${tmp_val}" =~ ^[0-9]+$ ]]; then VLESS_PORT="${tmp_val}"; fi
+      PUBLIC_KEY="$(echo "${vless_line}" | sed -n 's|.*[?&]pbk=\([^&#]*\).*|\1|p' || true)"
+      SHORT_ID="$(echo "${vless_line}" | sed -n 's|.*[?&]sid=\([^&#]*\).*|\1|p' || true)"
     fi
-    VMESS_PORT="$(grep -m1 'VMess + WS + TLS (TCP ' /root/nodes-info.txt | sed -n 's/.*TCP \([0-9]*\).*/\1/p' || echo "${VMESS_PORT}")"
+    tmp_val="$(grep -m1 'VMess + WS + TLS (TCP ' /root/nodes-info.txt | sed -n 's/.*TCP \([0-9]*\).*/\1/p' || true)"
+    if [[ "${tmp_val}" =~ ^[0-9]+$ ]]; then VMESS_PORT="${tmp_val}"; fi
     hy2_line="$(grep -m1 '^hysteria2://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
     if [[ -n "${hy2_line}" ]]; then
-      HY2_PASS="$(echo "${hy2_line}" | sed -n 's|^hysteria2://\([^@]*\)@.*|\1|p')"
-      HY2_PORT="$(echo "${hy2_line}" | sed -n 's|^hysteria2://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
+      HY2_PASS="$(echo "${hy2_line}" | sed -n 's|^hysteria2://\([^@]*\)@.*|\1|p' || true)"
+      tmp_val="$(echo "${hy2_line}" | sed -n 's|^hysteria2://[^@]*@[^:]*:\([0-9]*\).*|\1|p' || true)"
+      if [[ "${tmp_val}" =~ ^[0-9]+$ ]]; then HY2_PORT="${tmp_val}"; fi
     fi
     tuic_line="$(grep -m1 '^tuic://' /root/nodes-info.txt | tr -d ' \r\n' || true)"
     if [[ -n "${tuic_line}" ]]; then
-      TUIC_PASS="$(echo "${tuic_line}" | sed -n 's|^tuic://[^:]*:\([^@]*\)@.*|\1|p')"
-      TUIC_PORT="$(echo "${tuic_line}" | sed -n 's|^tuic://[^@]*@[^:]*:\([0-9]*\).*|\1|p')"
+      TUIC_PASS="$(echo "${tuic_line}" | sed -n 's|^tuic://[^:]*:\([^@]*\)@.*|\1|p' || true)"
+      tmp_val="$(echo "${tuic_line}" | sed -n 's|^tuic://[^:]*:[^@]*@[^:]*:\([0-9]*\).*|\1|p' || true)"
+      if [[ "${tmp_val}" =~ ^[0-9]+$ ]]; then TUIC_PORT="${tmp_val}"; fi
     fi
   fi
 
   if [[ -z "${SHARE_HOST:-}" && -d /root/cert ]]; then
-    local first_cert_dir
+    local first_cert_dir=""
     first_cert_dir="$(find /root/cert -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
-    [[ -n "${first_cert_dir}" ]] && SHARE_HOST="$(basename "${first_cert_dir}")"
+    if [[ -n "${first_cert_dir}" ]]; then SHARE_HOST="$(basename "${first_cert_dir}")"; fi
   fi
   if [[ -z "${SERVER_IP:-}" ]]; then
     SERVER_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
