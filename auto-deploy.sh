@@ -25,6 +25,46 @@ warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; exit 1; }
 trap 'echo -e "\033[1;31m[ERR ]\033[0m 脚本在第 ${LINENO} 行异常退出 (code=$?): ${BASH_COMMAND}" >&2' ERR
 
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  err "auto-deploy.sh 仅用于 Linux VPS 服务端全自动部署（3X-UI 官方无 macOS 服务端）。本地测试或 TLS 诊断请运行 vps-menu.sh。"
+fi
+
+# 跨平台服务控制抽象（兼容 Linux systemd 与 Alpine OpenRC）
+svc_is_active() {
+  local s="$1"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl is-active --quiet "$s" 2>/dev/null
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service "$s" status >/dev/null 2>&1
+  elif command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet "$s" 2>/dev/null
+  else
+    pgrep -x "$s" >/dev/null 2>&1
+  fi
+}
+
+svc_stop() {
+  local s="$1"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl stop "$s"
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service "$s" stop
+  elif command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "$s"
+  fi
+}
+
+svc_restart() {
+  local s="$1"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl restart "$s"
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service "$s" restart
+  elif command -v systemctl >/dev/null 2>&1; then
+    systemctl restart "$s"
+  fi
+}
+
 # 跨发行版基础依赖兜底安装（保障 Minimal 系统下 curl / ss / jq / openssl / cronie 可用）
 ensure_base_deps() {
   local need_install=0 cmd
@@ -43,10 +83,13 @@ ensure_base_deps() {
     dnf install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
   elif command -v yum >/dev/null 2>&1; then
     yum install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
+  elif command -v zypper >/dev/null 2>&1; then
+    zypper refresh >/dev/null 2>&1 || true
+    zypper --non-interactive install -y curl jq openssl util-linux ca-certificates socat iproute2 procps cron tar gzip >/dev/null
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed curl jq openssl util-linux ca-certificates socat iproute2 procps cronie tar gzip >/dev/null
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache curl jq openssl uuidgen ca-certificates socat iproute2 procps dcron tar gzip >/dev/null
+    apk add --no-cache bash curl jq openssl uuidgen ca-certificates socat iproute2 procps dcron tar gzip tzdata flock >/dev/null
   fi
 }
 
@@ -277,7 +320,7 @@ fi
 if [[ "${HAS_EXISTING}" -eq 1 ]]; then
   echo -e "\033[1;33m检测到当前机器已存在 3X-UI 部署记录！\033[0m"
   [[ -f "${STATE_FILE}" ]] && echo "  - 已发现配置快照: ${STATE_FILE}"
-  command -v x-ui >/dev/null 2>&1 && echo "  - 3X-UI 已安装 (运行状态: $(systemctl is-active x-ui 2>/dev/null || echo unknown))"
+  command -v x-ui >/dev/null 2>&1 && echo "  - 3X-UI 已安装 (运行状态: $(svc_is_active x-ui && echo active || echo inactive))"
   [[ -f /root/nodes-info.txt ]] && echo "  - 已发现汇总记录: /root/nodes-info.txt"
   echo ""
   echo "  1) 仅检查并自动补齐缺失项 (推荐，无需重新输入参数，保留已有规则)"
@@ -435,6 +478,11 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   for p in "${PANEL_PORT}/tcp" "${SUB_PORT}/tcp" "${VLESS_PORT}/tcp" "${VMESS_PORT}/tcp" "${TROJAN_PORT}/tcp" "${HY2_PORT}/udp" "${TUIC_PORT}/udp" "80/tcp"; do
     ufw allow "${p}" >/dev/null 2>&1 || true
   done
+elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
+  for p in "${PANEL_PORT}/tcp" "${SUB_PORT}/tcp" "${VLESS_PORT}/tcp" "${VMESS_PORT}/tcp" "${TROJAN_PORT}/tcp" "${HY2_PORT}/udp" "${TUIC_PORT}/udp" "80/tcp"; do
+    firewall-cmd --permanent --add-port="${p}" >/dev/null 2>&1 || true
+  done
+  firewall-cmd --reload >/dev/null 2>&1 || true
 fi
 
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
@@ -527,7 +575,7 @@ if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
   if /root/.acme.sh/acme.sh --issue --dns dns_cf -d "${DOMAIN}" --force >/dev/null 2>&1; then
     /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
       --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-      --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+      --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || rc-service x-ui restart >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
     [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "域名 Let's Encrypt 证书申请成功 (Cloudflare DNS-01): ${CERT_FILE}"
   fi
 fi
@@ -540,14 +588,14 @@ if [[ "${CERT_TRUSTED}" -eq 0 && "${IS_NAT}" -eq 0 ]]; then
     if /root/.acme.sh/acme.sh --issue -d "${DOMAIN}" --standalone --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || rc-service x-ui restart >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
       [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "域名 Let's Encrypt 证书申请成功 (HTTP-80): ${CERT_FILE}"
     fi
   else
     if /root/.acme.sh/acme.sh --issue -d "${SERVER_IP}" --standalone --certificate-profile shortlived --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${SERVER_IP}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
-        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+        --reloadcmd "x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || rc-service x-ui restart >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
       [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] && CERT_TRUSTED=1 && log "公网 IP 免费 CA 证书申请成功: ${CERT_FILE}"
     fi
   fi
@@ -668,11 +716,11 @@ if [[ "${REPAIR_MODE}" -eq 1 ]]; then
   if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
     API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
   fi
-  systemctl restart x-ui
+  svc_restart x-ui || true
   sleep 2
 else
   # 全装模式：先停止服务再写配置并签发 CLI Admin API Token（避免 SQLite 锁竞争，适配 3X-UI v3.12+）
-  systemctl stop x-ui >/dev/null 2>&1 || true
+  svc_stop x-ui >/dev/null 2>&1 || true
   SETTING_OUT="$(/usr/local/x-ui/x-ui setting \
     -username "${PANEL_USER}" -password "${PANEL_PASS}" \
     -port "${PANEL_PORT}" -webBasePath "${PANEL_PATH}" \
@@ -681,7 +729,7 @@ else
   if [[ -z "${API_TOKEN}" && -f /etc/x-ui/install-result.env ]]; then
     API_TOKEN="$( (source /etc/x-ui/install-result.env && printf '%s' "${XUI_API_TOKEN:-}") 2>/dev/null || true )"
   fi
-  systemctl restart x-ui
+  svc_restart x-ui || true
   sleep 2
 fi
 
@@ -1095,7 +1143,7 @@ NEED_RESTART=1
 fi
 
 if [[ "${NEED_RESTART}" -eq 1 ]]; then
-  systemctl restart x-ui
+  svc_restart x-ui || true
   sleep 4
 fi
 
@@ -1105,10 +1153,10 @@ save_state
 log "7/7 执行服务状态与端口监听自检，并保存汇总至 /root/nodes-info.txt ..."
 
 check_svc() {
-  if systemctl is-active --quiet "$1"; then
+  if svc_is_active "$1"; then
     echo -e "  \033[1;32m✓\033[0m 服务 $1 运行正常"
   else
-    echo -e "  \033[1;31m✗\033[0m 服务 $1 未运行！请执行 journalctl -u $1 -n 30 排查"
+    echo -e "  \033[1;31m✗\033[0m 服务 $1 未运行！请查看 journalctl -u $1 或 /var/log/messages 排查"
   fi
 }
 

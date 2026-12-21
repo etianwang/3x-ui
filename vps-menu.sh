@@ -52,21 +52,155 @@ ask_yn() {
   [[ "$ans" =~ ^[Yy]$ ]]
 }
 
+IS_MACOS=0
+[[ "$(uname -s)" == "Darwin" ]] && IS_MACOS=1
+
 require_root() {
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    return 0
+  fi
   if [[ "$(id -u)" -ne 0 ]]; then
     err "请使用 root 身份运行此脚本（例如：sudo bash $0）"
     exit 1
   fi
 }
 
+require_linux_vps() {
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    warn "当前系统为 macOS (Darwin)：3X-UI 服务端及 BBR / Swap / 防火墙管理仅支持 Linux VPS。"
+    warn "提示：macOS 本机可直接使用【在线 TLS 证书链诊断】【端口检查】【软件包更新】。"
+    return 1
+  fi
+  return 0
+}
+
+# 跨平台就地替换文本（兼容 macOS BSD sed 与 Linux GNU/BusyBox sed）
+inplace_sed() {
+  local expr="$1" file="$2"
+  [[ -f "$file" ]] || return 1
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    sed -i '' -e "$expr" "$file"
+  else
+    sed -i -e "$expr" "$file"
+  fi
+}
+
+# 跨平台服务管理抽象层（兼容 Linux systemd 与 Alpine OpenRC）
+svc_mgr_type() {
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    echo "macos"
+  elif command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    echo "systemd"
+  elif command -v rc-service >/dev/null 2>&1; then
+    echo "openrc"
+  elif command -v systemctl >/dev/null 2>&1; then
+    echo "systemd"
+  else
+    echo "none"
+  fi
+}
+
+svc_exists() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl list-unit-files "${s}.service" >/dev/null 2>&1 || [[ -f "/etc/systemd/system/${s}.service" || -f "/lib/systemd/system/${s}.service" ]] ;;
+    openrc)  [[ -x "/etc/init.d/${s}" ]] ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_is_active() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl is-active --quiet "$s" 2>/dev/null ;;
+    openrc)  rc-service "$s" status >/dev/null 2>&1 ;;
+    *)       pgrep -x "$s" >/dev/null 2>&1 ;;
+  esac
+}
+
+svc_is_enabled() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl is-enabled --quiet "$s" 2>/dev/null ;;
+    openrc)  rc-update show 2>/dev/null | grep -qw "$s" ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_start() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl start "$s" ;;
+    openrc)  rc-service "$s" start ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_stop() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl stop "$s" ;;
+    openrc)  rc-service "$s" stop ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_restart() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl restart "$s" ;;
+    openrc)  rc-service "$s" restart ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_enable() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl enable "$s" ;;
+    openrc)  rc-update add "$s" default ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_disable() {
+  local s="$1"
+  case "$(svc_mgr_type)" in
+    systemd) systemctl disable "$s" ;;
+    openrc)  rc-update del "$s" default ;;
+    *)       return 1 ;;
+  esac
+}
+
+svc_daemon_reload() {
+  [[ "$(svc_mgr_type)" == "systemd" ]] && systemctl daemon-reload 2>/dev/null || true
+}
+
+svc_logs() {
+  local s="$1" lines="${2:-20}"
+  if command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    journalctl -u "$s" -n "$lines" --no-pager 2>/dev/null || true
+  elif [[ -f "/var/log/${s}.log" ]]; then
+    tail -n "$lines" "/var/log/${s}.log" 2>/dev/null || true
+  elif [[ -f "/var/log/${s}/access.log" ]]; then
+    tail -n "$lines" "/var/log/${s}/access.log" 2>/dev/null || true
+  elif [[ -f /var/log/messages ]]; then
+    grep -i "$s" /var/log/messages 2>/dev/null | tail -n "$lines" || true
+  fi
+}
+
 # 识别包管理器并按需跨发行版安装基础命令
 detect_pkg_mgr() {
-  if command -v apt-get >/dev/null 2>&1; then
+  if [[ "$IS_MACOS" -eq 1 ]] && command -v brew >/dev/null 2>&1; then
+    echo "brew"
+  elif command -v apt-get >/dev/null 2>&1; then
     echo "apt"
   elif command -v dnf >/dev/null 2>&1; then
     echo "dnf"
   elif command -v yum >/dev/null 2>&1; then
     echo "yum"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "zypper"
   elif command -v pacman >/dev/null 2>&1; then
     echo "pacman"
   elif command -v apk >/dev/null 2>&1; then
@@ -80,16 +214,18 @@ detect_pkg_mgr() {
 resolve_pkg_name() {
   local mgr="$1" req="$2"
   case "${mgr}:${req}" in
-    apt:cron) echo "cron" ;;
+    apt:cron|zypper:cron) echo "cron" ;;
     dnf:cron|yum:cron|pacman:cron) echo "cronie" ;;
     apk:cron) echo "dcron" ;;
-    apt:ss|apk:ss|pacman:ss) echo "iproute2" ;;
+    apt:ss|apk:ss|pacman:ss|zypper:ss) echo "iproute2" ;;
     dnf:ss|yum:ss) echo "iproute" ;;
-    apt:pgrep|pacman:pgrep|apk:pgrep) echo "procps" ;;
+    apt:pgrep|pacman:pgrep|apk:pgrep|zypper:pgrep) echo "procps" ;;
     dnf:pgrep|yum:pgrep) echo "procps-ng" ;;
     dnf:sqlite3|yum:sqlite3|pacman:sqlite3|apk:sqlite3) echo "sqlite" ;;
+    zypper:sqlite3|apt:sqlite3) echo "sqlite3" ;;
     apt:uuidgen|apk:uuidgen) echo "uuid-runtime" ;;
-    dnf:uuidgen|yum:uuidgen|pacman:uuidgen) echo "util-linux" ;;
+    dnf:uuidgen|yum:uuidgen|pacman:uuidgen|zypper:uuidgen) echo "util-linux" ;;
+    brew:sqlite3) echo "sqlite" ;;
     *) echo "$req" ;;
   esac
 }
@@ -98,6 +234,10 @@ ensure_pkgs() {
   local mgr missing=() req mapped cmd_name
   mgr="$(detect_pkg_mgr)"
   for req in "$@"; do
+    # macOS 原生已提供 lsof / pgrep / launchd / 钥匙串，跳过 Linux 专属包
+    if [[ "$IS_MACOS" -eq 1 ]] && [[ "$req" == "cron" || "$req" == "ss" || "$req" == "iproute2" || "$req" == "ca-certificates" || "$req" == "pgrep" ]]; then
+      continue
+    fi
     cmd_name="$req"
     [[ "$req" == "iproute2" || "$req" == "iproute" ]] && cmd_name="ss"
     [[ "$req" == "procps" || "$req" == "procps-ng" ]] && cmd_name="pgrep"
@@ -124,8 +264,13 @@ ensure_pkgs() {
       ;;
     dnf) dnf install -y -q "${missing[@]}" ;;
     yum) yum install -y -q "${missing[@]}" ;;
+    zypper) zypper --non-interactive install -y "${missing[@]}" ;;
     pacman) pacman -Sy --noconfirm --needed "${missing[@]}" ;;
     apk) apk add --no-cache "${missing[@]}" ;;
+    brew)
+      [[ "$(id -u)" -eq 0 ]] && { warn "Homebrew 不支持以 root 安装，请手动执行: brew install ${missing[*]}"; return 1; }
+      brew install "${missing[@]}"
+      ;;
     *)
       err "无法识别包管理器，请手动安装: ${missing[*]}"
       return 1
@@ -176,11 +321,24 @@ pick_working_gh_mirror() {
   echo ""
 }
 
-# 端口监听占用检查与空闲端口扫描
+# 端口监听占用检查与空闲端口扫描（兼容 ss / lsof / netstat）
 is_port_busy() {
-  local proto="${1:-tcp}" port="$2" flag="-tln"
-  [[ "$proto" == "udp" ]] && flag="-uln"
-  ss -H "$flag" 2>/dev/null | grep -qE "[:.]${port}\b"
+  local proto="${1:-tcp}" port="$2"
+  if command -v ss >/dev/null 2>&1; then
+    local flag="-tln"
+    [[ "$proto" == "udp" ]] && flag="-uln"
+    ss -H "$flag" 2>/dev/null | grep -qE "[:.]${port}\b"
+  elif command -v lsof >/dev/null 2>&1; then
+    if [[ "$proto" == "udp" ]]; then
+      lsof -nP -iUDP:"$port" >/dev/null 2>&1
+    else
+      lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+    fi
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -an 2>/dev/null | grep -qE "[.:]${port}\b"
+  else
+    return 1
+  fi
 }
 
 find_next_free_port() {
@@ -239,6 +397,29 @@ upsert_xui_db_setting() {
   "
 }
 
+# 跨平台解析 OpenSSL 证书时间字符串为 Unix 秒（兼容 GNU date / macOS BSD date / Python3）
+parse_cert_epoch() {
+  local dt="$1" ts=""
+  ts="$(date -d "$dt" +%s 2>/dev/null || true)"
+  if [[ -z "$ts" && "$IS_MACOS" -eq 1 ]]; then
+    ts="$(date -j -f "%b %e %T %Y %Z" "$dt" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$dt" +%s 2>/dev/null || true)"
+  fi
+  if [[ -z "$ts" ]] && command -v python3 >/dev/null 2>&1; then
+    ts="$(python3 -c '
+import datetime, sys
+s = " ".join(sys.argv[1].split())
+for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y"):
+    try:
+        dt = datetime.datetime.strptime(s, fmt)
+        print(int(dt.replace(tzinfo=datetime.timezone.utc).timestamp()))
+        sys.exit(0)
+    except Exception:
+        pass
+' "$dt" 2>/dev/null || true)"
+  fi
+  echo "${ts:-0}"
+}
+
 # 检查指定证书文件是否受正规 CA 信任及剩余天数
 inspect_cert_file() {
   local file="$1"
@@ -250,10 +431,14 @@ inspect_cert_file() {
     trust_tag="正规CA"
   fi
   if [[ -n "$not_after" ]]; then
-    end_ts="$(date -d "$not_after" +%s 2>/dev/null || echo 0)"
+    end_ts="$(parse_cert_epoch "$not_after")"
     now_ts="$(date +%s)"
-    days_left="$(( (end_ts - now_ts) / 86400 ))"
-    echo "${trust_tag} · 剩余 ${days_left} 天"
+    if [[ "$end_ts" -gt 0 ]]; then
+      days_left="$(( (end_ts - now_ts) / 86400 ))"
+      echo "${trust_tag} · 剩余 ${days_left} 天"
+    else
+      echo "${trust_tag}"
+    fi
   else
     echo "${trust_tag}"
   fi
@@ -264,9 +449,9 @@ inspect_cert_file() {
 detect_web_proxy_status() {
   local items=() svc st installed=0
   for svc in nginx caddy apache2 httpd; do
-    if command -v "$svc" >/dev/null 2>&1 || systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
+    if command -v "$svc" >/dev/null 2>&1 || svc_exists "$svc"; then
       installed=1
-      if systemctl is-active --quiet "$svc" 2>/dev/null; then
+      if svc_is_active "$svc" || pgrep -x "$svc" >/dev/null 2>&1; then
         items+=("${svc}:${C_GREEN}运行中${C_RESET}")
       else
         items+=("${svc}:${C_DIM}未运行${C_RESET}")
@@ -288,16 +473,43 @@ print_banner() {
   local p_port s_port inbound_ports bbr_algo cert_file cert_summary
   local db_info web_info fw_info acme_info f2b_info docker_info
 
-  os="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s)"
-  kernel="$(uname -r)"
-  arch="$(uname -m)"
-  virt="$(systemd-detect-virt 2>/dev/null || echo "unknown")"
-  uptime_s="$(uptime -p 2>/dev/null | sed 's/^up //' || echo "N/A")"
-  cpu_cores="$(nproc 2>/dev/null || echo 1)"
-  load_avg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "N/A")"
-  mem_info="$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%s/%sMB (%.0f%%)", $3, $2, ($2>0?$3*100/$2:0)}' || echo "N/A")"
-  swap_info="$(free -m 2>/dev/null | awk '/^Swap:/ {if($2>0) printf "%s/%sMB", $3, $2; else print "未开启"}' || echo "未开启")"
-  disk_info="$(df -h / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}' || echo "N/A")"
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    os="$(sw_vers -productName 2>/dev/null || echo macOS) $(sw_vers -productVersion 2>/dev/null || true)"
+    kernel="$(uname -r)"
+    arch="$(uname -m)"
+    virt="Apple/Darwin"
+    uptime_s="$(uptime 2>/dev/null | sed -E 's/.*up ([^,]+(, [0-9:]+)?),.*/\1/' | xargs || echo "N/A")"
+    cpu_cores="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+    load_avg="$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1" "$2" "$3}' || echo "N/A")"
+    mem_info="$(python3 -c '
+import subprocess, re
+try:
+    tot = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]).strip()) // (1024*1024)
+    vm = subprocess.check_output(["vm_stat"]).decode()
+    ps = int(re.search(r"page size of (\d+)", vm).group(1))
+    def g(k):
+        m = re.search(rf"{k}:\s+(\d+)", vm)
+        return int(m.group(1)) if m else 0
+    used = (g("Pages active") + g("Pages wired down") + g("Pages occupied by compressor")) * ps // (1024*1024)
+    print(f"{used}/{tot}MB ({used*100//tot if tot else 0}%)")
+except Exception:
+    print("N/A")
+' 2>/dev/null || echo "N/A")"
+    swap_info="$(sysctl -n vm.swapusage 2>/dev/null | sed -n 's/.*used = \([^ ]*\) .*/\1/p' || echo "自动")"
+    [[ -z "$swap_info" ]] && swap_info="自动"
+    disk_info="$(df -h / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}' || echo "N/A")"
+  else
+    os="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s)"
+    kernel="$(uname -r)"
+    arch="$(uname -m)"
+    virt="$(systemd-detect-virt 2>/dev/null || (grep -qi container /proc/1/environ 2>/dev/null && echo "container") || echo "unknown")"
+    uptime_s="$(uptime -p 2>/dev/null | sed 's/^up //' || uptime 2>/dev/null | sed -E 's/.*up ([^,]+).*/\1/' || echo "N/A")"
+    cpu_cores="$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"
+    load_avg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "N/A")"
+    mem_info="$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%s/%sMB (%.0f%%)", $3, $2, ($2>0?$3*100/$2:0)}' || echo "N/A")"
+    swap_info="$(free -m 2>/dev/null | awk '/^Swap:/ {if($2>0) printf "%s/%sMB", $3, $2; else print "未开启"}' || echo "未开启")"
+    disk_info="$(df -h / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}' || echo "N/A")"
+  fi
   tz_now="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   pub_ip="${CACHED_PUBLIC_IP:-$(get_public_ip)}"
   CACHED_PUBLIC_IP="$pub_ip"
@@ -308,7 +520,7 @@ print_banner() {
     CACHED_XUI_VER="$xui_ver"
   fi
 
-  if systemctl is-active --quiet x-ui 2>/dev/null; then
+  if svc_is_active x-ui; then
     xui_state="${C_GREEN}运行中${C_RESET}${xui_ver:+ (${xui_ver})}"
   elif [[ -x "$XUI_BIN" ]]; then
     xui_state="${C_RED}已安装未运行${C_RESET}${xui_ver:+ (${xui_ver})}"
@@ -324,9 +536,9 @@ print_banner() {
     xray_state="${C_DIM}未安装${C_RESET}"
   fi
 
-  if systemctl is-active --quiet sing-box 2>/dev/null || pgrep -x "sing-box" >/dev/null 2>&1; then
+  if svc_is_active sing-box || pgrep -x "sing-box" >/dev/null 2>&1; then
     singbox_state="${C_GREEN}运行中${C_RESET}"
-  elif command -v sing-box >/dev/null 2>&1 || systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+  elif command -v sing-box >/dev/null 2>&1 || svc_exists sing-box; then
     singbox_state="${C_YELLOW}已装未运行${C_RESET}"
   else
     singbox_state="${C_DIM}未安装${C_RESET}"
@@ -345,11 +557,15 @@ print_banner() {
   [[ -z "$p_port" && -f "$STATE_FILE" ]] && p_port="$(grep -E '^PANEL_PORT=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
   [[ -z "$s_port" && -f "$STATE_FILE" ]] && s_port="$(grep -E '^SUB_PORT=' "$STATE_FILE" | cut -d= -f2 | tr -d "'" || true)"
 
-  bbr_algo="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
-  if [[ "$bbr_algo" == "bbr" ]]; then
-    bbr_algo="${C_GREEN}已开启 (bbr)${C_RESET}"
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    bbr_algo="${C_DIM}macOS 无需${C_RESET}"
   else
-    bbr_algo="${C_YELLOW}未开启 (${bbr_algo})${C_RESET}"
+    bbr_algo="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
+    if [[ "$bbr_algo" == "bbr" ]]; then
+      bbr_algo="${C_GREEN}已开启 (bbr)${C_RESET}"
+    else
+      bbr_algo="${C_YELLOW}未开启 (${bbr_algo})${C_RESET}"
+    fi
   fi
 
   cert_file="$(read_xui_db_setting "subCertFile" || true)"
@@ -381,9 +597,11 @@ print_banner() {
 
   web_info="$(detect_web_proxy_status)"
 
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  if [[ "$IS_MACOS" -eq 1 ]]; then
+    fw_info="$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -qi enabled && echo "${C_GREEN}macOS防火墙开${C_RESET}" || echo "${C_DIM}默认${C_RESET}")"
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
     fw_info="${C_GREEN}UFW启用${C_RESET}"
-  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+  elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
     fw_info="${C_GREEN}firewalld启用${C_RESET}"
   else
     fw_info="${C_DIM}未启用${C_RESET}"
@@ -391,7 +609,7 @@ print_banner() {
 
   [[ -x "$ACME_BIN" ]] && acme_info="${C_GREEN}已安装${C_RESET}" || acme_info="${C_DIM}未安装${C_RESET}"
 
-  if systemctl is-active --quiet fail2ban 2>/dev/null; then
+  if svc_is_active fail2ban; then
     f2b_info="${C_GREEN}运行中${C_RESET}"
   elif command -v fail2ban-client >/dev/null 2>&1; then
     f2b_info="${C_YELLOW}未运行${C_RESET}"
@@ -399,7 +617,7 @@ print_banner() {
     f2b_info="${C_DIM}未安装${C_RESET}"
   fi
 
-  if systemctl is-active --quiet docker 2>/dev/null; then
+  if svc_is_active docker || pgrep -x "dockerd" >/dev/null 2>&1 || pgrep -x "Docker" >/dev/null 2>&1; then
     docker_info="${C_GREEN}运行中${C_RESET}"
   elif command -v docker >/dev/null 2>&1; then
     docker_info="${C_YELLOW}未运行${C_RESET}"
@@ -427,6 +645,7 @@ print_banner() {
 
 # ------------------------- 1. 安装 3x-ui -------------------------
 action_install_xui() {
+  require_linux_vps || return 0
   echo ""
   echo "请选择安装方式："
   echo "  1) 仅安装 3X-UI 面板 (install.sh)"
@@ -445,7 +664,7 @@ action_install_xui() {
       gh_mir="$(pick_working_gh_mirror)"
       if [[ -n "$gh_mir" ]]; then
         warn "检测到直连 github.com 受限，已自动为临时安装脚本启用镜像加速: ${gh_mir}"
-        sed -i "s|https://github.com/MHSanaei/3x-ui|${gh_mir}/https://github.com/MHSanaei/3x-ui|g; s|https://raw.githubusercontent.com/MHSanaei/3x-ui|${gh_mir}/https://raw.githubusercontent.com/MHSanaei/3x-ui|g" "$tmp_inst"
+        inplace_sed "s|https://github.com/MHSanaei/3x-ui|${gh_mir}/https://github.com/MHSanaei/3x-ui|g; s|https://raw.githubusercontent.com/MHSanaei/3x-ui|${gh_mir}/https://raw.githubusercontent.com/MHSanaei/3x-ui|g" "$tmp_inst"
       fi
       bash "$tmp_inst"
       rm -f "$tmp_inst"
@@ -477,9 +696,10 @@ action_install_xui() {
 # ------------------------- 2. 重启 3x-ui 面板与服务 -------------------------
 # 重启 3x-ui 面板及 Xray 核心并核验端口监听；若宿主机额外安装了 sing-box / nginx / caddy 可按需联查/重启
 action_restart_xui() {
+  require_linux_vps || return 0
   echo ""
   local has_sb=0
-  if command -v sing-box >/dev/null 2>&1 || systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+  if command -v sing-box >/dev/null 2>&1 || svc_exists sing-box; then
     has_sb=1
   fi
 
@@ -487,7 +707,7 @@ action_restart_xui() {
   echo "  1) 重启 3X-UI 面板与 Xray 核心服务 [默认直接回车]"
   echo "  2) 仅使用官方 x-ui restart 命令重启并输出状态"
   if [[ "$has_sb" -eq 1 ]]; then
-    echo "  3) 重启独立 sing-box 服务 (systemctl restart sing-box)"
+    echo "  3) 重启独立 sing-box 服务"
   fi
   echo "  4) 重启常见 Web 反代服务 (nginx / caddy)"
   echo "  0) 返回"
@@ -499,16 +719,16 @@ action_restart_xui() {
       [[ -x "$XUI_BIN" ]] || { err "未检测到已安装的 3X-UI"; return 1; }
       info "正在重启 3X-UI 面板与核心服务..."
       if [[ "$sub" == "2" ]] && command -v x-ui >/dev/null 2>&1; then
-        x-ui restart || systemctl restart x-ui
+        x-ui restart || svc_restart x-ui
       else
-        systemctl restart x-ui
+        svc_restart x-ui
       fi
       sleep 2
-      if systemctl is-active --quiet x-ui 2>/dev/null; then
+      if svc_is_active x-ui; then
         info "✅ x-ui 面板服务运行中"
       else
         err "x-ui 启动失败，最近 20 行日志："
-        journalctl -u x-ui -n 20 --no-pager 2>/dev/null || true
+        svc_logs x-ui 20
         return 1
       fi
       if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
@@ -519,7 +739,7 @@ action_restart_xui() {
       if [[ -f "$XUI_DB" ]] && command -v sqlite3 >/dev/null 2>&1; then
         while IFS='|' read -r iid iport iproto iremark; do
           [[ -z "$iid" ]] && continue
-          if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+          if is_port_busy "tcp" "$iport" || is_port_busy "udp" "$iport"; then
             info "  ✓ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 监听正常"
           else
             warn "  ✗ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 未检测到监听"
@@ -529,15 +749,15 @@ action_restart_xui() {
       ;;
     3)
       if [[ "$has_sb" -eq 1 ]]; then
-        systemctl restart sing-box && sleep 1
-        systemctl is-active --quiet sing-box && info "✅ sing-box 服务重启成功并运行中" || err "sing-box 启动失败，请检查 journalctl -u sing-box"
+        svc_restart sing-box && sleep 1
+        svc_is_active sing-box && info "✅ sing-box 服务重启成功并运行中" || { err "sing-box 启动失败，日志："; svc_logs sing-box 20; }
       fi
       ;;
     4)
       local svc restarted=0
       for svc in nginx caddy apache2 httpd; do
-        if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 && (systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null); then
-          systemctl restart "$svc" && info "✅ ${svc} 重启完成" || err "${svc} 重启失败"
+        if svc_exists "$svc" && (svc_is_enabled "$svc" || svc_is_active "$svc"); then
+          svc_restart "$svc" && info "✅ ${svc} 重启完成" || err "${svc} 重启失败"
           restarted=1
         fi
       done
@@ -549,19 +769,20 @@ action_restart_xui() {
 
 # ------------------------- 3. 卸载 3x-ui -------------------------
 action_uninstall_xui() {
+  require_linux_vps || return 0
   echo ""
-  if [[ ! -x "$XUI_BIN" && ! -f /etc/systemd/system/x-ui.service ]]; then
+  if [[ ! -x "$XUI_BIN" && ! -f /etc/systemd/system/x-ui.service && ! -f /etc/init.d/x-ui ]]; then
     warn "当前系统未检测到已安装的 3X-UI。"
     return 0
   fi
   warn "即将停止并卸载 3X-UI 程序。"
   ask_yn "确认继续卸载 3X-UI 吗？" "N" || return 0
 
-  systemctl stop x-ui 2>/dev/null || true
-  systemctl disable x-ui 2>/dev/null || true
-  rm -f /etc/systemd/system/x-ui.service /usr/local/bin/x-ui /usr/bin/x-ui
+  svc_stop x-ui 2>/dev/null || true
+  svc_disable x-ui 2>/dev/null || true
+  rm -f /etc/systemd/system/x-ui.service /etc/init.d/x-ui /usr/local/bin/x-ui /usr/bin/x-ui
   rm -rf /usr/local/x-ui
-  systemctl daemon-reload 2>/dev/null || true
+  svc_daemon_reload
   info "3X-UI 服务与程序文件已移除。"
 
   if [[ -d /etc/x-ui ]] && ask_yn "是否同时删除面板数据库与配置目录 /etc/x-ui ？(选 N 可保留配置)" "N"; then
@@ -598,7 +819,7 @@ action_show_panel_info() {
 
   echo ""
   echo -e "${C_BOLD}--- [最近 20 行 x-ui 日志] ---${C_RESET}"
-  journalctl -u x-ui -n 20 --no-pager 2>/dev/null || true
+  svc_logs x-ui 20
 }
 
 # ------------------------- 5. 修复 / 申请受信任 SSL 证书 -------------------------
@@ -636,7 +857,7 @@ ensure_acme_installed() {
   local ca_dir="/root/.acme.sh/ca/acme-v02.api.letsencrypt.org/directory"
   if [[ -f "$acct_conf" ]] && grep -qE "ACCOUNT_EMAIL=.*(localhost|localdomain|example\.com|\.invalid|@local)" "$acct_conf" 2>/dev/null; then
     warn "检测到 acme.sh 账户配置了无效联系邮箱（会被 Let's Encrypt 拒绝），正在自动清理修复..."
-    sed -i '/^ACCOUNT_EMAIL=/d' "$acct_conf"
+    inplace_sed '/^ACCOUNT_EMAIL=/d' "$acct_conf"
     [[ -n "$acct_email" ]] && echo "ACCOUNT_EMAIL='${acct_email}'" >> "$acct_conf"
     if [[ -f "${ca_dir}/ca.conf" ]] && ( ! grep -q "ACCOUNT_URL=" "${ca_dir}/ca.conf" 2>/dev/null || grep -qE "localhost|localdomain|example\.com" "${ca_dir}/ca.conf" 2>/dev/null ); then
       rm -f "${ca_dir}/ca.conf" "${ca_dir}/account.json" 2>/dev/null || true
@@ -714,9 +935,9 @@ action_fix_domain_cert() {
       ss -tlnp 2>/dev/null | grep -E ':80\b' || true
       local wsvc
       for wsvc in nginx caddy apache2 httpd; do
-        if systemctl is-active --quiet "$wsvc" 2>/dev/null; then
+        if svc_is_active "$wsvc"; then
           if ask_yn "检测到 ${wsvc} 占用了 80 端口，是否临时停止 ${wsvc} 并在签发完成后自动重启恢复？" "Y"; then
-            systemctl stop "$wsvc" && paused_web="$wsvc"
+            svc_stop "$wsvc" && paused_web="$wsvc"
           fi
           break
         fi
@@ -730,7 +951,7 @@ action_fix_domain_cert() {
       issued=1
     fi
     if [[ -n "$paused_web" ]]; then
-      systemctl start "$paused_web" >/dev/null 2>&1 || warn "自动拉起 ${paused_web} 失败，请手动检查"
+      svc_start "$paused_web" >/dev/null 2>&1 || warn "自动拉起 ${paused_web} 失败，请手动检查"
       info "已恢复 ${paused_web} 服务运行。"
     fi
   fi
@@ -740,14 +961,15 @@ action_fix_domain_cert() {
     return 1
   fi
 
+  local reload_cmd="x-ui restart >/dev/null 2>&1 || systemctl restart x-ui >/dev/null 2>&1 || rc-service x-ui restart >/dev/null 2>&1 || true"
   "$ACME_BIN" --install-cert -d "$domain" --ecc \
     --fullchain-file "$fullchain" \
     --key-file "$privkey" \
-    --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true" || \
+    --reloadcmd "$reload_cmd" || \
   "$ACME_BIN" --install-cert -d "$domain" \
     --fullchain-file "$fullchain" \
     --key-file "$privkey" \
-    --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true"
+    --reloadcmd "$reload_cmd"
 
   if [[ ! -s "$fullchain" || ! -s "$privkey" ]]; then
     err "安装证书文件失败：$fullchain"
@@ -771,9 +993,9 @@ action_fix_domain_cert() {
         upsert_xui_db_setting "subDomain" "$domain" || true
       fi
       if [[ -f "$STATE_FILE" ]] && grep -q '^CERT_TRUSTED=' "$STATE_FILE"; then
-        sed -i "s/^CERT_TRUSTED=.*/CERT_TRUSTED='1'/" "$STATE_FILE" 2>/dev/null || true
+        inplace_sed "s/^CERT_TRUSTED=.*/CERT_TRUSTED='1'/" "$STATE_FILE" 2>/dev/null || true
       fi
-      systemctl restart x-ui
+      svc_restart x-ui
       info "✅ 已同步更新面板与订阅证书并重启 x-ui 服务！"
     fi
   fi
@@ -793,8 +1015,8 @@ action_renew_all_certs() {
     local force_flag=""
     ask_yn "是否强制立即重签 (--force)？(仅当证书损坏时选 y)" "N" && force_flag="--force"
     "$ACME_BIN" --cron --home /root/.acme.sh $force_flag || true
-    if systemctl is-active --quiet x-ui 2>/dev/null; then
-      systemctl restart x-ui
+    if svc_is_active x-ui; then
+      svc_restart x-ui
       info "已触发 x-ui 重启加载最新证书。"
     fi
   fi
@@ -893,12 +1115,12 @@ fix_sub_diagnostics() {
 
   echo ""
   echo -e "${C_BOLD}=== 1) 服务与 Xray 内核状态 ===${C_RESET}"
-  if systemctl is-active --quiet x-ui 2>/dev/null; then
+  if svc_is_active x-ui; then
     info "x-ui 服务运行中"
   else
     err "x-ui 服务未运行！"
   fi
-  if pgrep -x xray-linux-amd64 >/dev/null 2>&1 || pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1; then
+  if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
     info "xray 核心进程存活"
   else
     err "未检测到 xray 核心进程！所有代理节点将出现 actively refused（连接被拒）。"
@@ -927,7 +1149,7 @@ fix_sub_diagnostics() {
   s_port="$(read_xui_db_setting "subPort" || true)"
   for p in "${p_port:-}" "${s_port:-}"; do
     [[ -z "$p" ]] && continue
-    if ss -tln 2>/dev/null | grep -qE "[:.]${p}\b"; then
+    if is_port_busy "tcp" "$p"; then
       info "  TCP ${p} (面板/订阅) 监听正常"
     else
       err "  TCP ${p} 未监听！"
@@ -935,7 +1157,7 @@ fix_sub_diagnostics() {
   done
   while IFS='|' read -r iid iport iproto iremark; do
     [[ -z "$iid" ]] && continue
-    if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+    if is_port_busy "tcp" "$iport" || is_port_busy "udp" "$iport"; then
       info "  入站 #${iid} [${iproto}] ${iremark:-无备注} 端口 ${iport} 监听正常"
     else
       err "  入站 #${iid} [${iproto}] ${iremark:-无备注} 端口 ${iport} 未监听！(客户端将报 connection refused)"
@@ -1079,8 +1301,8 @@ PY
   fi
 
   mv -f "$tmp_bin" "$XUI_BIN"
-  if systemctl is-active --quiet x-ui 2>/dev/null; then
-    systemctl restart x-ui
+  if svc_is_active x-ui; then
+    svc_restart x-ui
     sleep 2
   fi
 
@@ -1111,7 +1333,7 @@ restore_xui_ads_binary() {
   cp -f "$orig_bak" "${XUI_BIN}.restore.$$"
   chmod 755 "${XUI_BIN}.restore.$$"
   mv -f "${XUI_BIN}.restore.$$" "$XUI_BIN"
-  systemctl restart x-ui 2>/dev/null || true
+  svc_restart x-ui 2>/dev/null || true
   info "✅ 已恢复原版二进制文件。"
 }
 
@@ -1164,7 +1386,7 @@ fix_hwid_limit_zero() {
   esac
 
   helper_backup_xui_db || return 1
-  systemctl stop x-ui 2>/dev/null || true
+  svc_stop x-ui 2>/dev/null || true
 
   if [[ -n "$target_sub" ]]; then
     local esc_sub="${target_sub//\'/\'\'}"
@@ -1207,7 +1429,7 @@ fix_hwid_limit_zero() {
     fi
   fi
 
-  systemctl start x-ui
+  svc_start x-ui
   sleep 2
   info "✅ HWID 限制已归零并重启 x-ui！"
   local probe_id="${target_sub}"
@@ -1224,7 +1446,7 @@ fix_sub_standard_format() {
   upsert_xui_db_setting "subEncrypt" "true"
   upsert_xui_db_setting "subJsonAutoDetect" "false"
   upsert_xui_db_setting "subClashAutoDetect" "false"
-  systemctl restart x-ui
+  svc_restart x-ui
   sleep 2
   info "✅ 已启用标准订阅 (subEnable=true, subEncrypt=true) 并关闭 UA 自动劫持，已重启 x-ui。"
 }
@@ -1255,7 +1477,7 @@ fix_ports_and_restart() {
       ufw allow "$spec" >/dev/null 2>&1 || true
     done
     info "UFW 已放行端口: ${ports[*]}"
-  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+  elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
     for spec in "${ports[@]}"; do
       firewall-cmd --permanent --add-port="$spec" >/dev/null 2>&1 || true
     done
@@ -1266,17 +1488,17 @@ fix_ports_and_restart() {
   fi
 
   info "正在重启 x-ui 服务并核对端口监听..."
-  systemctl restart x-ui
+  svc_restart x-ui
   sleep 3
-  if ! systemctl is-active --quiet x-ui; then
+  if ! svc_is_active x-ui; then
     err "x-ui 启动失败！以下为最近 25 行错误日志："
-    journalctl -u x-ui -n 25 --no-pager 2>/dev/null || true
+    svc_logs x-ui 25
     return 1
   fi
 
   while IFS='|' read -r iid iport iproto iremark; do
     [[ -z "$iid" ]] && continue
-    if ss -tuln 2>/dev/null | grep -qE "[:.]${iport}\b"; then
+    if is_port_busy "tcp" "$iport" || is_port_busy "udp" "$iport"; then
       info "  ✓ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 监听正常"
     else
       err "  ✗ 入站 #${iid} [${iproto}] ${iremark:-无备注} (${iport}) 仍未监听！请查看 x-ui 日志排查配置冲突"
@@ -1415,7 +1637,7 @@ issue_central_panel_token() {
     warn "检测到面板当前仅监听本机地址 (${PANEL_LISTEN_VAL})，远程总面板将无法连接！"
     if ask_yn "是否改为监听全部网卡 (0.0.0.0) 并重启面板？" "Y"; then
       "$XUI_BIN" setting -listenIP "0.0.0.0"
-      systemctl restart x-ui
+      svc_restart x-ui
       sleep 2
       PANEL_LISTEN_VAL="0.0.0.0"
       info "已修改 listenIP 为 0.0.0.0。"
@@ -1463,13 +1685,13 @@ issue_central_panel_token() {
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
     ufw allow "${PANEL_PORT_VAL}/tcp" >/dev/null 2>&1 || true
     info "UFW 已确保放行面板端口 TCP ${PANEL_PORT_VAL}"
-  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+  elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
     firewall-cmd --permanent --add-port="${PANEL_PORT_VAL}/tcp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
     info "firewalld 已确保放行面板端口 TCP ${PANEL_PORT_VAL}"
   fi
 
-  systemctl is-active --quiet x-ui || { systemctl start x-ui; sleep 2; }
+  svc_is_active x-ui || { svc_start x-ui; sleep 2; }
 
   # 本机回环实测 API Bearer 鉴权是否畅通
   local api_probe
@@ -1536,7 +1758,7 @@ action_panel_tools() {
       echo ""
       [[ -z "$u" || -z "$p" ]] && { err "用户名或密码不能为空"; return 1; }
       "$XUI_BIN" setting -username "$u" -password "$p" -resetTwoFactor
-      systemctl restart x-ui
+      svc_restart x-ui
       info "✅ 账号已重置并重启面板。"
       ;;
     2)
@@ -1559,7 +1781,7 @@ action_panel_tools() {
       fi
       read -rp "新访问路径前缀 (留空保持，例如 mypanel): " nb
       [[ -n "$nb" ]] && "$XUI_BIN" setting -webBasePath "$nb"
-      systemctl restart x-ui
+      svc_restart x-ui
       info "✅ 面板监听配置已更新，若开有防火墙请同步放行端口。"
       ;;
     3)
@@ -1574,9 +1796,9 @@ action_panel_tools() {
       read -rp "请输入要恢复的备份文件完整路径: " rf
       [[ -f "$rf" ]] || { err "文件不存在"; return 1; }
       ask_yn "确认覆盖当前 /etc/x-ui 并重启服务？" "N" || return 0
-      systemctl stop x-ui 2>/dev/null || true
+      svc_stop x-ui 2>/dev/null || true
       tar -xzf "$rf" -C /
-      systemctl start x-ui
+      svc_start x-ui
       info "✅ 恢复完成。"
       ;;
     *) return 0 ;;
@@ -1585,6 +1807,7 @@ action_panel_tools() {
 
 # ------------------------- 11. 开启 BBR 与网络调优 -------------------------
 action_enable_bbr() {
+  require_linux_vps || return 0
   echo ""
   local cur_cc
   cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")"
@@ -1608,21 +1831,22 @@ net.ipv4.tcp_fastopen = 3
 EOF
   # 清理旧 sysctl.conf 重复行以免冲突
   if [[ -f /etc/sysctl.conf ]]; then
-    sed -i '/net\.core\.default_qdisc/d;/net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
+    inplace_sed '/net\.core\.default_qdisc/d;/net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
   fi
   sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-vps-bbr.conf
 
   if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; then
     info "✅ TCP BBR + FQ 已生效！"
   else
-    warn "已写入配置，如未立即生效请尝试重启 VPS 后验证。"
+    warn "已写入配置，如未立即生效（或处于 LXC/OpenVZ/Alpine 容器共享宿主机内核）请视虚拟化类型而定。"
   fi
 }
 
 # ------------------------- 12. 虚拟内存 Swap 管理 -------------------------
 action_manage_swap() {
+  require_linux_vps || return 0
   echo ""
-  free -h
+  free -h 2>/dev/null || free
   echo ""
   echo "  1) 创建 / 调整 Swap (如 1024MB / 2048MB)"
   echo "  2) 关闭并删除 /swapfile"
@@ -1633,28 +1857,28 @@ action_manage_swap() {
       read -rp "请输入期望 Swap 大小 (MB) [默认 1024]: " size_mb
       size_mb="${size_mb:-1024}"
       [[ "$size_mb" =~ ^[0-9]+$ && "$size_mb" -ge 128 ]] || { err "请输入 >= 128 的整数"; return 1; }
-      if swapon --show | grep -q '/swapfile'; then
+      if swapon --show 2>/dev/null | grep -q '/swapfile'; then
         swapoff /swapfile || true
       fi
       rm -f /swapfile
       if command -v fallocate >/dev/null 2>&1; then
-        fallocate -l "${size_mb}M" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=progress
+        fallocate -l "${size_mb}M" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$size_mb"
       else
-        dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=progress
+        dd if=/dev/zero of=/swapfile bs=1M count="$size_mb"
       fi
       chmod 600 /swapfile
       mkswap /swapfile
       swapon /swapfile
-      sed -i '\|/swapfile|d' /etc/fstab
+      inplace_sed '\|/swapfile|d' /etc/fstab
       echo '/swapfile none swap sw 0 0' >> /etc/fstab
       sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
       info "✅ ${size_mb}MB Swap 已就绪："
-      free -h
+      free -h 2>/dev/null || free
       ;;
     2)
       swapoff /swapfile 2>/dev/null || true
       rm -f /swapfile
-      sed -i '\|/swapfile|d' /etc/fstab
+      inplace_sed '\|/swapfile|d' /etc/fstab
       info "已关闭并移除 /swapfile。"
       ;;
     *) return 0 ;;
@@ -1664,21 +1888,27 @@ action_manage_swap() {
 # ------------------------- 13. 端口排查、DNS 与防火墙 -------------------------
 action_network_firewall() {
   echo ""
-  echo "  1) 查看当前本机监听端口占用 (ss -tulpn)"
+  echo "  1) 查看当前本机监听端口占用"
   echo "  2) 切换本机 DNS (1.1.1.1 / 8.8.8.8)"
   echo "  3) 防火墙查看与一键放行端口 (适配 UFW / Firewalld)"
   echo "  0) 返回"
   read -rp "选择: " sub
   case "$sub" in
     1)
-      ss -tulpn 2>/dev/null || netstat -tulpn
+      if [[ "$IS_MACOS" -eq 1 ]]; then
+        lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null | head -n 60
+      else
+        ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null || netstat -an
+      fi
       ;;
     2)
+      require_linux_vps || return 0
       ask_yn "将 /etc/resolv.conf 设为 1.1.1.1 与 8.8.8.8？" "N" || return 0
       printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
       info "✅ DNS 已更新。"
       ;;
     3)
+      require_linux_vps || return 0
       read -rp "请输入需要放行的端口号 (如 2053 或 2096): " fport
       [[ "$fport" =~ ^[0-9]+$ ]] || { err "端口无效"; return 1; }
       if command -v ufw >/dev/null 2>&1; then
@@ -1709,20 +1939,27 @@ action_cleanup_update() {
   read -rp "选择: " sub
   case "$sub" in
     1)
-      if [[ "$mgr" == "apt" ]]; then
-        apt-get update && apt-get upgrade -y && apt-get autoremove -y && apt-get clean
-      elif [[ "$mgr" == "dnf" || "$mgr" == "yum" ]]; then
-        "$mgr" upgrade -y && "$mgr" autoremove -y && "$mgr" clean all
-      fi
+      case "$mgr" in
+        apt) apt-get update && apt-get upgrade -y && apt-get autoremove -y && apt-get clean ;;
+        dnf|yum) "$mgr" upgrade -y && "$mgr" autoremove -y && "$mgr" clean all ;;
+        zypper) zypper refresh && zypper --non-interactive update -y && zypper clean --all ;;
+        pacman) pacman -Syu --noconfirm && pacman -Sc --noconfirm ;;
+        apk) apk update && apk upgrade && apk cache clean ;;
+        brew) brew update && brew upgrade && brew cleanup ;;
+        *) warn "未识别包管理器，跳过软件包更新" ;;
+      esac
       journalctl --vacuum-size=50M 2>/dev/null || true
       info "✅ 更新与清理完成。"
       ;;
     2)
-      if [[ "$mgr" == "apt" ]]; then
-        apt-get autoremove -y && apt-get clean
-      elif [[ "$mgr" == "dnf" || "$mgr" == "yum" ]]; then
-        "$mgr" clean all
-      fi
+      case "$mgr" in
+        apt) apt-get autoremove -y && apt-get clean ;;
+        dnf|yum) "$mgr" clean all ;;
+        zypper) zypper clean --all ;;
+        pacman) pacman -Sc --noconfirm ;;
+        apk) apk cache clean ;;
+        brew) brew cleanup ;;
+      esac
       journalctl --vacuum-size=50M 2>/dev/null || true
       rm -rf /tmp/*.tmp 2>/dev/null || true
       info "✅ 垃圾与日志清理完成。"
@@ -1743,6 +1980,7 @@ action_security_and_tools() {
   read -rp "选择: " sub
   case "$sub" in
     1)
+      require_linux_vps || return 0
       ensure_pkgs fail2ban || return 1
       cat > /etc/fail2ban/jail.local <<'EOF'
 [DEFAULT]
@@ -1753,51 +1991,62 @@ maxretry = 5
 [sshd]
 enabled = true
 EOF
-      systemctl enable fail2ban
-      systemctl restart fail2ban
+      svc_enable fail2ban || true
+      svc_restart fail2ban || true
       fail2ban-client status sshd 2>/dev/null || true
       info "✅ Fail2Ban 已运行，SSH 连续 5 次输错自动封禁 1 小时。"
       ;;
     2)
-      if command -v timedatectl >/dev/null 2>&1; then
+      require_linux_vps || return 0
+      if command -v timedatectl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         timedatectl set-timezone Asia/Shanghai || true
         timedatectl set-ntp true || true
         timedatectl
       else
+        ensure_pkgs tzdata >/dev/null 2>&1 || true
         ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
         date
       fi
       info "✅ 时区与时间同步已更新。"
       ;;
     3)
+      require_linux_vps || return 0
       read -rp "请输入新的 SSH 端口 (建议 10000-60000): " sport
       [[ "$sport" =~ ^[0-9]+$ && "$sport" -ge 22 && "$sport" -le 65535 ]] || { err "端口范围不合法"; return 1; }
       ask_yn "请确认云厂商安全组和防火墙已先放行 TCP ${sport}，再修改 SSH 端口？" "N" || return 0
-      sed -i '/^#\?Port /d' /etc/ssh/sshd_config
+      inplace_sed '/^#*Port /d' /etc/ssh/sshd_config
       echo "Port ${sport}" >> /etc/ssh/sshd_config
-      systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+      svc_restart ssh 2>/dev/null || svc_restart sshd 2>/dev/null || true
       info "✅ SSH 端口已修改为 ${sport}。请另开新终端测试能连上后再关闭当前连接！"
       ;;
     4)
+      require_linux_vps || return 0
       if command -v docker >/dev/null 2>&1; then
         info "Docker 已安装: $(docker --version)"
       else
-        ensure_pkgs curl
-        curl -fsSL https://get.docker.com | sh
-        systemctl enable docker
-        systemctl start docker
+        if [[ "$(detect_pkg_mgr)" == "apk" ]]; then
+          ensure_pkgs docker docker-cli-compose
+        else
+          ensure_pkgs curl
+          curl -fsSL https://get.docker.com | sh
+        fi
+        svc_enable docker || true
+        svc_start docker || true
         info "✅ Docker 安装完成。"
       fi
       ;;
     5)
       local target="/usr/local/bin/vps"
+      if [[ "$IS_MACOS" -eq 1 && -d /opt/homebrew/bin && ! -w /usr/local/bin ]]; then
+        target="/opt/homebrew/bin/vps"
+      fi
       if [[ -f "$0" && "$0" != *"fd/"* && "$0" != "/dev/fd"* ]]; then
         cp -f "$0" "$target"
       else
         curl -sL "$SELF_URL" -o "$target"
       fi
       chmod +x "$target"
-      info "✅ 注册成功！以后在任何终端输入 ${C_BOLD}vps${C_RESET} 即可直接打开本菜单。"
+      info "✅ 注册成功！以后在任何终端输入 ${C_BOLD}vps${C_RESET} 即可直接打开本菜单 (${target})。"
       ;;
     *) return 0 ;;
   esac
