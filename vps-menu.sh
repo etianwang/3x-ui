@@ -260,13 +260,38 @@ inspect_cert_file() {
 }
 
 # ------------------------- 顶部实时系统看板 -------------------------
+# 检测 Web/反代服务状态（Nginx / Caddy / Apache），便于排查 80/443 端口占用与反代架构
+detect_web_proxy_status() {
+  local items=() svc st installed=0
+  for svc in nginx caddy apache2 httpd; do
+    if command -v "$svc" >/dev/null 2>&1 || systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
+      installed=1
+      if systemctl is-active --quiet "$svc" 2>/dev/null; then
+        items+=("${svc}:${C_GREEN}运行中${C_RESET}")
+      else
+        items+=("${svc}:${C_DIM}未运行${C_RESET}")
+      fi
+    fi
+  done
+  if [[ "$installed" -eq 0 ]]; then
+    echo "${C_DIM}Nginx/Caddy 未安装${C_RESET}"
+  else
+    local IFS=' | '
+    echo "${items[*]}"
+  fi
+}
+
 print_banner() {
   clear 2>/dev/null || true
-  local os kernel uptime_s cpu_cores load_avg mem_info swap_info disk_info
-  local tz_now pub_ip xui_state p_port s_port bbr_algo cert_file cert_summary
+  local os kernel arch virt uptime_s cpu_cores load_avg mem_info swap_info disk_info
+  local tz_now pub_ip xui_state xui_ver xray_state ad_state
+  local p_port s_port inbound_ports bbr_algo cert_file cert_summary
+  local db_info web_info fw_info acme_info f2b_info docker_info
 
   os="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s)"
   kernel="$(uname -r)"
+  arch="$(uname -m)"
+  virt="$(systemd-detect-virt 2>/dev/null || echo "unknown")"
   uptime_s="$(uptime -p 2>/dev/null | sed 's/^up //' || echo "N/A")"
   cpu_cores="$(nproc 2>/dev/null || echo 1)"
   load_avg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "N/A")"
@@ -277,12 +302,34 @@ print_banner() {
   pub_ip="${CACHED_PUBLIC_IP:-$(get_public_ip)}"
   CACHED_PUBLIC_IP="$pub_ip"
 
+  xui_ver=""
+  if [[ -x "$XUI_BIN" ]]; then
+    xui_ver="${CACHED_XUI_VER:-$("$XUI_BIN" -v 2>/dev/null | head -n 1 | awk '{print $NF}' | tr -d '\r\n' || true)}"
+    CACHED_XUI_VER="$xui_ver"
+  fi
+
   if systemctl is-active --quiet x-ui 2>/dev/null; then
-    xui_state="${C_GREEN}运行中${C_RESET}"
+    xui_state="${C_GREEN}运行中${C_RESET}${xui_ver:+ (${xui_ver})}"
   elif [[ -x "$XUI_BIN" ]]; then
-    xui_state="${C_RED}已安装未运行${C_RESET}"
+    xui_state="${C_RED}已安装未运行${C_RESET}${xui_ver:+ (${xui_ver})}"
   else
     xui_state="${C_DIM}未安装${C_RESET}"
+  fi
+
+  if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
+    xray_state="${C_GREEN}运行中${C_RESET}"
+  elif [[ -x "$XUI_BIN" ]]; then
+    xray_state="${C_RED}未运行${C_RESET}"
+  else
+    xray_state="${C_DIM}未安装${C_RESET}"
+  fi
+
+  if [[ ! -x "$XUI_BIN" ]]; then
+    ad_state="${C_DIM}-${C_RESET}"
+  elif grep -qaE "MHSanaei/sponsors|sponsors\.sanaei\.dev" "$XUI_BIN" 2>/dev/null; then
+    ad_state="${C_YELLOW}含原版广告${C_RESET}"
+  else
+    ad_state="${C_GREEN}已去广告${C_RESET}"
   fi
 
   p_port="$(read_xui_setting "port" || true)"
@@ -301,17 +348,72 @@ print_banner() {
   [[ -z "$cert_file" ]] && cert_file="$(read_xui_db_setting "webCertFile" || true)"
   cert_summary="$(inspect_cert_file "${cert_file:-}")"
 
+  # SQLite3 与 x-ui.db 状态（含已启用入站端口汇总与 HWID 拦截预警）
+  inbound_ports="无"
+  if [[ -f "$XUI_DB" ]]; then
+    local db_size sql_st in_cnt hwid_cnt
+    db_size="$(du -h "$XUI_DB" 2>/dev/null | awk '{print $1}' || echo "?")"
+    if command -v sqlite3 >/dev/null 2>&1; then
+      sql_st="${C_GREEN}sqlite3就绪${C_RESET}"
+      in_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM inbounds WHERE enable=1;" 2>/dev/null || echo 0)"
+      inbound_ports="$(sqlite3 "$XUI_DB" "SELECT port FROM inbounds WHERE enable=1 ORDER BY port;" 2>/dev/null | paste -sd, - || true)"
+      [[ -z "$inbound_ports" ]] && inbound_ports="无"
+      hwid_cnt="$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM clients WHERE limit_hwid > 0;" 2>/dev/null || echo 0)"
+      if [[ "$hwid_cnt" -gt 0 ]]; then
+        db_info="x-ui.db (${db_size} · ${sql_st} · 入站:${in_cnt} · ${C_YELLOW}HWID拦截:${hwid_cnt}条${C_RESET})"
+      else
+        db_info="x-ui.db (${db_size} · ${sql_st} · 启用入站:${in_cnt} · HWID拦截:0)"
+      fi
+    else
+      db_info="x-ui.db (${db_size} · ${C_YELLOW}缺sqlite3命令${C_RESET})"
+    fi
+  else
+    command -v sqlite3 >/dev/null 2>&1 && db_info="${C_DIM}未生成x-ui.db (sqlite3已装)${C_RESET}" || db_info="${C_DIM}未安装 (缺sqlite3)${C_RESET}"
+  fi
+
+  web_info="$(detect_web_proxy_status)"
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    fw_info="${C_GREEN}UFW启用${C_RESET}"
+  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    fw_info="${C_GREEN}firewalld启用${C_RESET}"
+  else
+    fw_info="${C_DIM}未启用${C_RESET}"
+  fi
+
+  [[ -x "$ACME_BIN" ]] && acme_info="${C_GREEN}已安装${C_RESET}" || acme_info="${C_DIM}未安装${C_RESET}"
+
+  if systemctl is-active --quiet fail2ban 2>/dev/null; then
+    f2b_info="${C_GREEN}运行中${C_RESET}"
+  elif command -v fail2ban-client >/dev/null 2>&1; then
+    f2b_info="${C_YELLOW}未运行${C_RESET}"
+  else
+    f2b_info="${C_DIM}未安装${C_RESET}"
+  fi
+
+  if systemctl is-active --quiet docker 2>/dev/null; then
+    docker_info="${C_GREEN}运行中${C_RESET}"
+  elif command -v docker >/dev/null 2>&1; then
+    docker_info="${C_YELLOW}未运行${C_RESET}"
+  else
+    docker_info="${C_DIM}未安装${C_RESET}"
+  fi
+
   echo -e "${C_CYAN}================================================================${C_RESET}"
   echo -e "${C_BOLD}              3X-UI & VPS 综合运维工具箱 (独立版)${C_RESET}"
   echo -e "  ${C_DIM}制作人: etianwang  |  GitHub: https://github.com/etianwang${C_RESET}"
   echo -e "  ${C_DIM}项目仓: https://github.com/etianwang/3x-ui${C_RESET}"
   echo -e "${C_CYAN}================================================================${C_RESET}"
-  echo -e " 系统版本 : ${os} (${kernel})   运行时长: ${uptime_s}"
-  echo -e " 系统时间 : ${tz_now}       公网 IP : ${C_BOLD}${pub_ip}${C_RESET}"
-  echo -e " CPU/负载 : ${cpu_cores} 核 (${load_avg})   内存: ${mem_info}   Swap: ${swap_info}"
-  echo -e " 磁盘占用 : ${disk_info}         BBR 加速: ${bbr_algo}"
-  echo -e " 3X-UI    : ${xui_state}   面板端口: ${p_port:-未设}   订阅端口: ${s_port:-未设}"
+  echo -e " 系统信息 : ${os} (${kernel} · ${arch} · ${virt})"
+  echo -e " 运行时长 : ${uptime_s}   系统时间: ${tz_now}"
+  echo -e " 公网 IP  : ${C_BOLD}${pub_ip}${C_RESET}       BBR 加速: ${bbr_algo}"
+  echo -e " 硬件资源 : ${cpu_cores} 核 (${load_avg})  内存: ${mem_info}  Swap: ${swap_info}  磁盘: ${disk_info}"
+  echo -e " 3X-UI    : ${xui_state}   Xray核心: ${xray_state}   去广告: ${ad_state}"
+  echo -e " 端口汇总 : 面板=${p_port:-未设}  订阅=${s_port:-未设}  启用入站=${inbound_ports}"
   echo -e " 证书状态 : ${cert_summary} ${C_DIM}(${cert_file:-无})${C_RESET}"
+  echo -e " 数据库   : ${db_info}"
+  echo -e " Web 反代 : ${web_info}   防火墙: ${fw_info}   acme.sh: ${acme_info}"
+  echo -e " 安全/容器: Fail2Ban=${f2b_info}   Docker=${docker_info}"
   echo -e "${C_CYAN}----------------------------------------------------------------${C_RESET}"
 }
 
