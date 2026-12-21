@@ -12,8 +12,10 @@ set -Eeuo pipefail
 #   - 自动配置后台 HTTPS + 2096 订阅页 + 完整客户端分流规则 + 服务端防断网路由
 # ==============================================================================
 
-# 使用你 fork 的 3x-ui 仓库 install.sh 地址 & 默认根域名
+# 使用你 fork 的 3x-ui 仓库 install.sh 地址（不可达时自动回退官方原仓/镜像）& 默认根域名
 INSTALL_SCRIPT_URL="${INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/install.sh}"
+UPSTREAM_INSTALL_URL="${UPSTREAM_INSTALL_URL:-https://raw.githubusercontent.com/MHSanaei/3x-ui/main/install.sh}"
+GH_MIRRORS=("https://ghfast.top" "https://gh-proxy.org")
 BASE_DOMAIN="${BASE_DOMAIN:-cco.ccwu.cc}"
 STATE_FILE="/etc/x-ui/auto-deploy.state"
 
@@ -22,6 +24,98 @@ log()  { echo -e "\033[1;32m[INFO]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; exit 1; }
 trap 'echo -e "\033[1;31m[ERR ]\033[0m 脚本在第 ${LINENO} 行异常退出 (code=$?): ${BASH_COMMAND}" >&2' ERR
+
+# 跨发行版基础依赖兜底安装（保障 Minimal 系统下 curl / ss / jq / openssl / cronie 可用）
+ensure_base_deps() {
+  local need_install=0 cmd
+  for cmd in curl jq openssl socat ss tar crontab; do
+    command -v "$cmd" >/dev/null 2>&1 || need_install=1
+  done
+  [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || need_install=1
+  [[ "$need_install" -eq 0 ]] && return 0
+
+  log "检测到最小化系统或缺少基础工具，正在自动补齐依赖..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl jq openssl uuid-runtime ca-certificates socat iproute2 procps cron tar gzip >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q curl jq openssl util-linux ca-certificates socat iproute procps-ng cronie tar gzip >/dev/null
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm --needed curl jq openssl util-linux ca-certificates socat iproute2 procps cronie tar gzip >/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache curl jq openssl uuidgen ca-certificates socat iproute2 procps dcron tar gzip >/dev/null
+  fi
+}
+
+# 多源拉取脚本（自建仓 -> 官方原仓 -> GitHub 镜像加速），校验确实为合法 shell 脚本
+download_script_resilient() {
+  local dst="$1"
+  shift
+  local candidates=() url mir
+  for url in "$@"; do
+    [[ -n "$url" ]] || continue
+    candidates+=("$url")
+    if [[ "$url" == https://raw.githubusercontent.com/* || "$url" == https://github.com/* ]]; then
+      for mir in "${GH_MIRRORS[@]}"; do
+        candidates+=("${mir}/${url}")
+      done
+    fi
+  done
+
+  for url in "${candidates[@]}"; do
+    if curl -fsSL --retry 2 --connect-timeout 6 --max-time 25 "$url" -o "$dst" 2>/dev/null; then
+      if head -n 3 "$dst" | grep -q "^#!/" && ! head -n 5 "$dst" | grep -qiE "<html|<!doctype"; then
+        log "已拉取安装源: ${url}"
+        return 0
+      fi
+    fi
+    warn "下载源不可用，切换下一备用源: ${url}"
+  done
+  return 1
+}
+
+# 探测可用 GitHub 加速镜像（仅直连 github.com 受阻时启用）
+pick_gh_mirror_if_needed() {
+  if curl -sIL --connect-timeout 4 --max-time 8 "https://github.com/MHSanaei/3x-ui/releases/latest" >/dev/null 2>&1; then
+    echo ""
+    return 0
+  fi
+  local mir
+  for mir in "${GH_MIRRORS[@]}"; do
+    if curl -sIL --connect-timeout 4 --max-time 10 "${mir}/https://github.com/MHSanaei/3x-ui/releases/latest" >/dev/null 2>&1; then
+      echo "$mir"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+# 端口监听占用检测与空闲端口自动顺延
+is_port_busy() {
+  local proto="${1:-tcp}" port="$2" flag="-tln"
+  [[ "$proto" == "udp" ]] && flag="-uln"
+  ss -H "$flag" 2>/dev/null | grep -qE "[:.]${port}\b"
+}
+
+next_free_port() {
+  local proto="$1" desired="$2" reserved="${3:-}" p="$2" tries=0
+  while [[ "$tries" -lt 200 ]]; do
+    if ! is_port_busy "$proto" "$p" && [[ " ${reserved} " != *" ${p} "* ]]; then
+      echo "$p"
+      return 0
+    fi
+    p=$((p + 1))
+    [[ "$p" -gt 65000 ]] && p=10000
+    tries=$((tries + 1))
+  done
+  echo "$desired"
+}
+
+# 在正式分配端口和拉取 IP 前先确保基础工具存在
+ensure_base_deps || true
 
 save_state() {
   mkdir -p /etc/x-ui
@@ -229,17 +323,20 @@ if [[ -n "${NAT_BASE_PORT}" ]]; then
   TROJAN_PORT=$((NAT_BASE_PORT + 6))
 else
   IS_NAT=0
-  PANEL_PORT=2053
-  SUB_PORT=2096
-  VLESS_PORT=443
-  VMESS_PORT=8443
-  TROJAN_PORT=2083
-  HY2_PORT=443     # UDP 443，与 VLESS TCP 443 互不冲突
-  TUIC_PORT=8443   # UDP 8443，与 VMess TCP 8443 互不冲突
+  _used_tcp=""
+  _used_udp=""
+  _p=""
+  _p="$(next_free_port tcp 2053 "$_used_tcp")"; [[ "$_p" != "2053" ]] && warn "TCP 2053 已被占用，面板端口自动切换为 ${_p}"; PANEL_PORT="$_p"; _used_tcp="${_used_tcp} $_p"
+  _p="$(next_free_port tcp 2096 "$_used_tcp")"; [[ "$_p" != "2096" ]] && warn "TCP 2096 已被占用，订阅端口自动切换为 ${_p}"; SUB_PORT="$_p"; _used_tcp="${_used_tcp} $_p"
+  _p="$(next_free_port tcp 443 "$_used_tcp")";  [[ "$_p" != "443" ]]  && warn "TCP 443 已被占用，VLESS 端口自动切换为 ${_p}"; VLESS_PORT="$_p"; _used_tcp="${_used_tcp} $_p"
+  _p="$(next_free_port tcp 8443 "$_used_tcp")"; [[ "$_p" != "8443" ]] && warn "TCP 8443 已被占用，VMess 端口自动切换为 ${_p}"; VMESS_PORT="$_p"; _used_tcp="${_used_tcp} $_p"
+  _p="$(next_free_port tcp 2083 "$_used_tcp")"; [[ "$_p" != "2083" ]] && warn "TCP 2083 已被占用，Trojan 端口自动切换为 ${_p}"; TROJAN_PORT="$_p"; _used_tcp="${_used_tcp} $_p"
+  _p="$(next_free_port udp 443 "$_used_udp")";  [[ "$_p" != "443" ]]  && warn "UDP 443 已被占用，Hysteria2 端口自动切换为 ${_p}"; HY2_PORT="$_p"; _used_udp="${_used_udp} $_p"
+  _p="$(next_free_port udp 8443 "$_used_udp")"; [[ "$_p" != "8443" ]] && warn "UDP 8443 已被占用，TUIC 端口自动切换为 ${_p}"; TUIC_PORT="$_p"; _used_udp="${_used_udp} $_p"
 fi
 
 # 问题 2: 确认当前机器入站 IP（兼容随机出口 IP / NAT 入口 IP 不同的机器）
-DETECTED_IP="$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+DETECTED_IP="$(curl -s4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 4 https://ifconfig.me/ip 2>/dev/null || curl -s4 --max-time 4 https://ipv4.icanhazip.com 2>/dev/null || true)"
 ask "2) 当前机器入站 IP (若与出口IP不同请手动输入，相同直接回车)" "${DETECTED_IP}" SERVER_IP
 [[ -n "${SERVER_IP}" ]] || err "未获取到入站 IP，请手动输入"
 
@@ -320,14 +417,8 @@ ask_yn "确认开始全自动部署?" "y" || exit 0
 fi
 
 # ========================= 1. 基础环境与优化 =========================
-log "1/7 安装依赖、配置 1GB Swap、开启 BBR 与放行防火墙..."
-if command -v apt-get >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  apt-get install -y -qq curl jq openssl uuid-runtime ca-certificates socat >/dev/null
-elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
-  (dnf install -y -q curl jq openssl util-linux ca-certificates socat || yum install -y -q curl jq openssl util-linux ca-certificates socat) >/dev/null
-fi
+log "1/7 校验基础依赖、配置 1GB Swap、开启 BBR 与放行防火墙..."
+ensure_base_deps || true
 
 if [[ $(swapon --show | wc -l) -eq 0 ]]; then
   fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
@@ -401,7 +492,14 @@ if [[ "${REPAIR_MODE}" -eq 1 && -s "${CERT_FILE}" && -s "${KEY_FILE}" ]]; then
   log "  ✓ 检测到已有 SSL 证书，跳过重新签发: ${CERT_FILE} (信任CA=${CERT_TRUSTED})"
 else
 if [[ ! -f /root/.acme.sh/acme.sh ]]; then
-  curl -s https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
+  if ! curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1; then
+    warn "get.acme.sh 拉取失败，改从 GitHub/加速镜像安装 acme.sh..."
+    _tmp_acme="/tmp/acme-inst.$$.sh"
+    if download_script_resilient "$_tmp_acme" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"; then
+      sh "$_tmp_acme" --install-online -m "admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
+      rm -f "$_tmp_acme"
+    fi
+  fi
 fi
 /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 
@@ -416,9 +514,11 @@ if [[ -n "${DOMAIN}" && -n "${CF_TOKEN}" ]]; then
   fi
 fi
 
-# 其次: 独立 IP 机走 80 端口 standalone 验证
+# 其次: 独立 IP 机走 80 端口 standalone 验证（先检测 80 端口是否已被占用以免白等超时）
 if [[ "${CERT_TRUSTED}" -eq 0 && "${IS_NAT}" -eq 0 ]]; then
-  if [[ -n "${DOMAIN}" ]]; then
+  if is_port_busy tcp 80; then
+    warn "80 端口已被其他服务占用，跳过 HTTP-80 验证并走自签 ECC 证书兜底。"
+  elif [[ -n "${DOMAIN}" ]]; then
     if /root/.acme.sh/acme.sh --issue -d "${DOMAIN}" --standalone --force >/dev/null 2>&1; then
       /root/.acme.sh/acme.sh --install-cert -d "${DOMAIN}" \
         --fullchain-file "${CERT_FILE}" --key-file "${KEY_FILE}" \
@@ -530,7 +630,15 @@ PY
 
 log "3/7 检查 / 安装 3X-UI..."
 if ! command -v x-ui >/dev/null 2>&1; then
-  XUI_NONINTERACTIVE=1 bash <(curl -Ls "${INSTALL_SCRIPT_URL}") || true
+  _tmp_inst="/tmp/xui-install.$$.sh"
+  download_script_resilient "$_tmp_inst" "${INSTALL_SCRIPT_URL}" "${UPSTREAM_INSTALL_URL}" || err "所有 3X-UI 安装脚本源均不可达"
+  _gh_mir="$(pick_gh_mirror_if_needed)"
+  if [[ -n "${_gh_mir}" ]]; then
+    warn "直连 github.com 受限，已自动切换加速镜像完成面板下载: ${_gh_mir}"
+    sed -i "s|https://github.com/MHSanaei/3x-ui|${_gh_mir}/https://github.com/MHSanaei/3x-ui|g; s|https://raw.githubusercontent.com/MHSanaei/3x-ui|${_gh_mir}/https://raw.githubusercontent.com/MHSanaei/3x-ui|g" "$_tmp_inst"
+  fi
+  XUI_NONINTERACTIVE=1 bash "$_tmp_inst" || true
+  rm -f "$_tmp_inst"
 fi
 command -v x-ui >/dev/null 2>&1 || err "3X-UI 安装失败"
 strip_xui_panel_ads || true

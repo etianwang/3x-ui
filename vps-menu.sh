@@ -10,8 +10,11 @@
 set -u
 
 INSTALL_URL="${INSTALL_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/install.sh}"
+UPSTREAM_INSTALL_URL="${UPSTREAM_INSTALL_URL:-https://raw.githubusercontent.com/MHSanaei/3x-ui/main/install.sh}"
 AUTO_DEPLOY_URL="${AUTO_DEPLOY_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/auto-deploy.sh}"
 SELF_URL="${SELF_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/vps-menu.sh}"
+GH_MIRRORS=("https://ghfast.top" "https://gh-proxy.org")
+APT_UPDATED=0
 XUI_BIN="/usr/local/x-ui/x-ui"
 XUI_DB="/etc/x-ui/x-ui.db"
 STATE_FILE="/etc/x-ui/auto-deploy.state"
@@ -56,7 +59,7 @@ require_root() {
   fi
 }
 
-# 识别包管理器并按需安装基础命令
+# 识别包管理器并按需跨发行版安装基础命令
 detect_pkg_mgr() {
   if command -v apt-get >/dev/null 2>&1; then
     echo "apt"
@@ -64,36 +67,134 @@ detect_pkg_mgr() {
     echo "dnf"
   elif command -v yum >/dev/null 2>&1; then
     echo "yum"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "pacman"
+  elif command -v apk >/dev/null 2>&1; then
+    echo "apk"
   else
     echo ""
   fi
 }
 
+# 将通用工具名映射到各发行版真实包名（解决 Minimal 系统缺依赖与包名差异）
+resolve_pkg_name() {
+  local mgr="$1" req="$2"
+  case "${mgr}:${req}" in
+    apt:cron) echo "cron" ;;
+    dnf:cron|yum:cron|pacman:cron) echo "cronie" ;;
+    apk:cron) echo "dcron" ;;
+    apt:ss|apk:ss|pacman:ss) echo "iproute2" ;;
+    dnf:ss|yum:ss) echo "iproute" ;;
+    apt:pgrep|pacman:pgrep|apk:pgrep) echo "procps" ;;
+    dnf:pgrep|yum:pgrep) echo "procps-ng" ;;
+    dnf:sqlite3|yum:sqlite3|pacman:sqlite3|apk:sqlite3) echo "sqlite" ;;
+    apt:uuidgen|apk:uuidgen) echo "uuid-runtime" ;;
+    dnf:uuidgen|yum:uuidgen|pacman:uuidgen) echo "util-linux" ;;
+    *) echo "$req" ;;
+  esac
+}
+
 ensure_pkgs() {
-  local missing=() pkg mgr
-  for pkg in "$@"; do
-    command -v "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+  local mgr missing=() req mapped cmd_name
+  mgr="$(detect_pkg_mgr)"
+  for req in "$@"; do
+    cmd_name="$req"
+    [[ "$req" == "iproute2" || "$req" == "iproute" ]] && cmd_name="ss"
+    [[ "$req" == "procps" || "$req" == "procps-ng" ]] && cmd_name="pgrep"
+    [[ "$req" == "uuid-runtime" ]] && cmd_name="uuidgen"
+    [[ "$req" == "cronie" || "$req" == "dcron" || "$req" == "cron" ]] && cmd_name="crontab"
+    if [[ "$req" == "ca-certificates" ]]; then
+      [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] && continue
+    elif command -v "$cmd_name" >/dev/null 2>&1; then
+      continue
+    fi
+    mapped="$(resolve_pkg_name "$mgr" "$req")"
+    missing+=("$mapped")
   done
   [[ "${#missing[@]}" -eq 0 ]] && return 0
 
-  mgr="$(detect_pkg_mgr)"
   info "正在安装缺少的基础工具: ${missing[*]} ..."
   case "$mgr" in
     apt)
-      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      if [[ "${APT_UPDATED}" -eq 0 ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        APT_UPDATED=1
+      fi
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
       ;;
-    dnf)
-      dnf install -y -q "${missing[@]}"
-      ;;
-    yum)
-      yum install -y -q "${missing[@]}"
-      ;;
+    dnf) dnf install -y -q "${missing[@]}" ;;
+    yum) yum install -y -q "${missing[@]}" ;;
+    pacman) pacman -Sy --noconfirm --needed "${missing[@]}" ;;
+    apk) apk add --no-cache "${missing[@]}" ;;
     *)
       err "无法识别包管理器，请手动安装: ${missing[*]}"
       return 1
       ;;
   esac
+}
+
+# 多源拉取可执行脚本（依次尝试传入 URL -> 镜像加速），并校验其确实为 shell 脚本
+download_script_with_fallback() {
+  local dst="$1"
+  shift
+  local candidates=() url mir
+  for url in "$@"; do
+    [[ -n "$url" ]] || continue
+    candidates+=("$url")
+    if [[ "$url" == https://raw.githubusercontent.com/* || "$url" == https://github.com/* ]]; then
+      for mir in "${GH_MIRRORS[@]}"; do
+        candidates+=("${mir}/${url}")
+      done
+    fi
+  done
+
+  for url in "${candidates[@]}"; do
+    if curl -fsSL --retry 2 --connect-timeout 6 --max-time 25 "$url" -o "$dst" 2>/dev/null; then
+      if head -n 3 "$dst" | grep -q "^#!/" && ! head -n 5 "$dst" | grep -qiE "<html|<!doctype"; then
+        info "已成功获取脚本源: ${url}"
+        return 0
+      fi
+    fi
+    warn "源不可用或内容异常，尝试下一个备选源: ${url}"
+  done
+  return 1
+}
+
+# 探测可用的 GitHub 下载镜像（仅在直连 github.com 失败时启用）
+pick_working_gh_mirror() {
+  if curl -sIL --connect-timeout 4 --max-time 8 "https://github.com/MHSanaei/3x-ui/releases/latest" >/dev/null 2>&1; then
+    echo ""
+    return 0
+  fi
+  local mir
+  for mir in "${GH_MIRRORS[@]}"; do
+    if curl -sIL --connect-timeout 4 --max-time 10 "${mir}/https://github.com/MHSanaei/3x-ui/releases/latest" >/dev/null 2>&1; then
+      echo "$mir"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+# 端口监听占用检查与空闲端口扫描
+is_port_busy() {
+  local proto="${1:-tcp}" port="$2" flag="-tln"
+  [[ "$proto" == "udp" ]] && flag="-uln"
+  ss -H "$flag" 2>/dev/null | grep -qE "[:.]${port}\b"
+}
+
+find_next_free_port() {
+  local proto="${1:-tcp}" p="$2" tries=0
+  while [[ "$tries" -lt 200 ]]; do
+    if ! is_port_busy "$proto" "$p"; then
+      echo "$p"
+      return 0
+    fi
+    p=$((p + 1))
+    [[ "$p" -gt 65000 ]] && p=10000
+    tries=$((tries + 1))
+  done
+  echo "$2"
 }
 
 # 读取本机公网 IPv4（带超时兜底，不卡住菜单刷新）
@@ -224,21 +325,38 @@ action_install_xui() {
   read -rp "选择 [1/2/0]: " sub
   case "$sub" in
     1)
-      ensure_pkgs curl socat sqlite3 cron
-      bash <(curl -Ls "$INSTALL_URL")
+      ensure_pkgs curl socat sqlite3 cron tar gzip ca-certificates ss pgrep
+      local tmp_inst="/tmp/xui-install.$$.sh" gh_mir=""
+      if ! download_script_with_fallback "$tmp_inst" "$INSTALL_URL" "$UPSTREAM_INSTALL_URL"; then
+        rm -f "$tmp_inst"
+        err "所有安装源均拉取失败，请检查服务器外网连通性。"
+        return 1
+      fi
+      gh_mir="$(pick_working_gh_mirror)"
+      if [[ -n "$gh_mir" ]]; then
+        warn "检测到直连 github.com 受限，已自动为临时安装脚本启用镜像加速: ${gh_mir}"
+        sed -i "s|https://github.com/MHSanaei/3x-ui|${gh_mir}/https://github.com/MHSanaei/3x-ui|g; s|https://raw.githubusercontent.com/MHSanaei/3x-ui|${gh_mir}/https://raw.githubusercontent.com/MHSanaei/3x-ui|g" "$tmp_inst"
+      fi
+      bash "$tmp_inst"
+      rm -f "$tmp_inst"
       echo ""
       info "安装流程结束，正在自动执行面板去广告（屏蔽登录页与页首顶部赞助商广告）..."
       patch_xui_ads_binary "auto" || warn "自动去广告未完成，稍后可在主菜单 [7 -> 6] 手动重试。"
       ;;
     2)
-      local local_dir
+      ensure_pkgs curl socat sqlite3 jq openssl tar gzip ca-certificates ss pgrep
+      local local_dir tmp_auto="/tmp/xui-auto-deploy.$$.sh"
       local_dir="$(cd "$(dirname "$0")" && pwd)"
       if [[ -f "${local_dir}/auto-deploy.sh" ]]; then
         info "检测到本地 ${local_dir}/auto-deploy.sh，直接运行..."
         bash "${local_dir}/auto-deploy.sh"
+      elif download_script_with_fallback "$tmp_auto" "$AUTO_DEPLOY_URL"; then
+        bash "$tmp_auto"
+        rm -f "$tmp_auto"
       else
-        info "正在从仓库拉取 auto-deploy.sh ..."
-        bash <(curl -Ls "$AUTO_DEPLOY_URL")
+        rm -f "$tmp_auto"
+        err "auto-deploy.sh 所有下载源均不可达。"
+        return 1
       fi
       patch_xui_ads_binary "auto" >/dev/null 2>&1 || true
       ;;
@@ -302,11 +420,19 @@ action_show_panel_info() {
 
 # ------------------------- 4. 修复 / 申请受信任 SSL 证书 -------------------------
 ensure_acme_installed() {
-  ensure_pkgs curl socat openssl cron
+  ensure_pkgs curl socat openssl cron tar ca-certificates
   if [[ ! -x "$ACME_BIN" ]]; then
     info "正在安装 acme.sh ..."
-    curl -s https://get.acme.sh | sh -s email="cert@localhost.localdomain" >/dev/null
+    if ! curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="cert@localhost.localdomain" >/dev/null 2>&1; then
+      warn "get.acme.sh 拉取失败，尝试从 GitHub/加速镜像兜底安装 acme.sh ..."
+      local tmp_acme="/tmp/acme-install.$$.sh"
+      if download_script_with_fallback "$tmp_acme" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"; then
+        sh "$tmp_acme" --install-online -m "cert@localhost.localdomain" >/dev/null 2>&1 || true
+        rm -f "$tmp_acme"
+      fi
+    fi
   fi
+  [[ -x "$ACME_BIN" ]] || { err "acme.sh 安装失败，请检查网络"; return 1; }
   "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 }
 
@@ -368,15 +494,31 @@ action_fix_domain_cert() {
       issued=1
     fi
   else
-    # 检查 80 端口是否被占用
-    if ss -tlnp 2>/dev/null | grep -qE ':80\b'; then
+    # 检查 80 端口是否被占用，若为常见 Web 服务支持临时暂停并于签发后自动恢复
+    local paused_web=""
+    if is_port_busy "tcp" 80; then
       warn "检测到 80 端口已被占用："
-      ss -tlnp 2>/dev/null | grep -E ':80\b'
-      ask_yn "若继续 standalone 验证可能因端口冲突失败，仍要尝试吗？" "N" || return 1
+      ss -tlnp 2>/dev/null | grep -E ':80\b' || true
+      local wsvc
+      for wsvc in nginx caddy apache2 httpd; do
+        if systemctl is-active --quiet "$wsvc" 2>/dev/null; then
+          if ask_yn "检测到 ${wsvc} 占用了 80 端口，是否临时停止 ${wsvc} 并在签发完成后自动重启恢复？" "Y"; then
+            systemctl stop "$wsvc" && paused_web="$wsvc"
+          fi
+          break
+        fi
+      done
+      if [[ -z "$paused_web" ]] && is_port_busy "tcp" 80; then
+        ask_yn "80 端口仍被占用，standalone 验证可能失败，仍要强行尝试吗？" "N" || return 1
+      fi
     fi
     info "正在通过 HTTP-80 验证申请 ${domain} 证书..."
     if "$ACME_BIN" --issue -d "$domain" --standalone --keylength ec-256 --force; then
       issued=1
+    fi
+    if [[ -n "$paused_web" ]]; then
+      systemctl start "$paused_web" >/dev/null 2>&1 || warn "自动拉起 ${paused_web} 失败，请手动检查"
+      info "已恢复 ${paused_web} 服务运行。"
     fi
   fi
 
@@ -1187,8 +1329,22 @@ action_panel_tools() {
     2)
       [[ -x "$XUI_BIN" ]] || { err "未安装 x-ui"; return 1; }
       read -rp "新面板端口 (例如 2053): " np
+      if [[ "$np" =~ ^[0-9]+$ ]]; then
+        local cur_p
+        cur_p="$(read_xui_setting "port" || true)"
+        if [[ "$np" != "$cur_p" ]] && is_port_busy "tcp" "$np"; then
+          local suggest_p
+          suggest_p="$(find_next_free_port "tcp" "$((np + 1))")"
+          warn "TCP ${np} 端口已被其他程序占用！附近空闲端口为: ${suggest_p}"
+          if ask_yn "是否改用空闲端口 ${suggest_p}？" "Y"; then
+            np="$suggest_p"
+          else
+            return 1
+          fi
+        fi
+        "$XUI_BIN" setting -port "$np"
+      fi
       read -rp "新访问路径前缀 (留空保持，例如 mypanel): " nb
-      [[ "$np" =~ ^[0-9]+$ ]] && "$XUI_BIN" setting -port "$np"
       [[ -n "$nb" ]] && "$XUI_BIN" setting -webBasePath "$nb"
       systemctl restart x-ui
       info "✅ 面板监听配置已更新，若开有防火墙请同步放行端口。"
@@ -1437,6 +1593,7 @@ EOF
 # ------------------------- 主菜单循环 -------------------------
 main_menu() {
   require_root
+  ensure_pkgs curl ss pgrep openssl >/dev/null 2>&1 || true
   while true; do
     print_banner
     echo -e " ${C_BOLD}1.${C_RESET} 安装 3x-ui (原版 / auto-deploy 全自动)"
