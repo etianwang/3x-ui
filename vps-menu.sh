@@ -420,19 +420,47 @@ action_show_panel_info() {
 
 # ------------------------- 4. 修复 / 申请受信任 SSL 证书 -------------------------
 ensure_acme_installed() {
+  local target_domain="${1:-}" acct_email=""
+  if [[ -n "$target_domain" && "$target_domain" == *.* && ! "$target_domain" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    acct_email="admin@${target_domain}"
+  fi
   ensure_pkgs curl socat openssl cron tar ca-certificates
   if [[ ! -x "$ACME_BIN" ]]; then
     info "正在安装 acme.sh ..."
-    if ! curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="cert@localhost.localdomain" >/dev/null 2>&1; then
+    local install_ok=0
+    if [[ -n "$acct_email" ]]; then
+      curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="$acct_email" >/dev/null 2>&1 && install_ok=1
+    else
+      curl -fsSL --max-time 20 https://get.acme.sh | sh >/dev/null 2>&1 && install_ok=1
+    fi
+    if [[ "$install_ok" -ne 1 ]]; then
       warn "get.acme.sh 拉取失败，尝试从 GitHub/加速镜像兜底安装 acme.sh ..."
       local tmp_acme="/tmp/acme-install.$$.sh"
       if download_script_with_fallback "$tmp_acme" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"; then
-        sh "$tmp_acme" --install-online -m "cert@localhost.localdomain" >/dev/null 2>&1 || true
+        if [[ -n "$acct_email" ]]; then
+          sh "$tmp_acme" --install-online -m "$acct_email" >/dev/null 2>&1 || true
+        else
+          sh "$tmp_acme" --install-online >/dev/null 2>&1 || true
+        fi
         rm -f "$tmp_acme"
       fi
     fi
   fi
   [[ -x "$ACME_BIN" ]] || { err "acme.sh 安装失败，请检查网络"; return 1; }
+
+  # 自动修复历史遗留的无效注册邮箱（.localdomain / localhost / example.com 会导致 Let's Encrypt 报 400 invalidContact）
+  local acct_conf="/root/.acme.sh/account.conf"
+  if [[ -f "$acct_conf" ]] && grep -qE "ACCOUNT_EMAIL=.*(localhost|localdomain|example\.com|\.invalid|@local)" "$acct_conf" 2>/dev/null; then
+    warn "检测到 acme.sh 账户配置了无效联系邮箱（会被 Let's Encrypt 拒绝），正在自动清理修复..."
+    sed -i '/^ACCOUNT_EMAIL=/d' "$acct_conf"
+    [[ -n "$acct_email" ]] && echo "ACCOUNT_EMAIL='${acct_email}'" >> "$acct_conf"
+    # 若上次因邮箱无效导致未注册成功（无 ACCOUNT_URL），清掉残余 ca.conf 以便重新注册
+    local ca_dir="/root/.acme.sh/ca/acme-v02.api.letsencrypt.org/directory"
+    if [[ -f "${ca_dir}/ca.conf" ]] && ! grep -q "ACCOUNT_URL=" "${ca_dir}/ca.conf" 2>/dev/null; then
+      rm -f "${ca_dir}/ca.conf" "${ca_dir}/account.json" 2>/dev/null || true
+    fi
+  fi
+
   "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 }
 
@@ -465,7 +493,7 @@ action_fix_domain_cert() {
   echo "  2) Cloudflare DNS-01 API 验证 (推荐，支持 NAT 机 / 不占用 80 端口 / 无惧代理)"
   read -rp "选择 [1/2]: " mode
 
-  ensure_acme_installed || return 1
+  ensure_acme_installed "$domain" || return 1
 
   local cert_dir="/root/cert/${domain}"
   local fullchain="${cert_dir}/fullchain.pem"

@@ -492,13 +492,31 @@ if [[ "${REPAIR_MODE}" -eq 1 && -s "${CERT_FILE}" && -s "${KEY_FILE}" ]]; then
   log "  ✓ 检测到已有 SSL 证书，跳过重新签发: ${CERT_FILE} (信任CA=${CERT_TRUSTED})"
 else
 if [[ ! -f /root/.acme.sh/acme.sh ]]; then
-  if ! curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="admin@${DOMAIN:-example.com}" >/dev/null 2>&1; then
+  _acme_ok=0
+  if [[ -n "${DOMAIN}" ]]; then
+    curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="admin@${DOMAIN}" >/dev/null 2>&1 && _acme_ok=1 || true
+  else
+    curl -fsSL --max-time 20 https://get.acme.sh | sh >/dev/null 2>&1 && _acme_ok=1 || true
+  fi
+  if [[ "$_acme_ok" -ne 1 ]]; then
     warn "get.acme.sh 拉取失败，改从 GitHub/加速镜像安装 acme.sh..."
     _tmp_acme="/tmp/acme-inst.$$.sh"
     if download_script_resilient "$_tmp_acme" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"; then
-      sh "$_tmp_acme" --install-online -m "admin@${DOMAIN:-example.com}" >/dev/null 2>&1 || true
+      if [[ -n "${DOMAIN}" ]]; then
+        sh "$_tmp_acme" --install-online -m "admin@${DOMAIN}" >/dev/null 2>&1 || true
+      else
+        sh "$_tmp_acme" --install-online >/dev/null 2>&1 || true
+      fi
       rm -f "$_tmp_acme"
     fi
+  fi
+fi
+if [[ -f /root/.acme.sh/account.conf ]] && grep -qE "ACCOUNT_EMAIL=.*(localhost|localdomain|example\.com|\.invalid|@local)" /root/.acme.sh/account.conf 2>/dev/null; then
+  sed -i '/^ACCOUNT_EMAIL=/d' /root/.acme.sh/account.conf
+  [[ -n "${DOMAIN}" ]] && echo "ACCOUNT_EMAIL='admin@${DOMAIN}'" >> /root/.acme.sh/account.conf
+  _ca_dir="/root/.acme.sh/ca/acme-v02.api.letsencrypt.org/directory"
+  if [[ -f "${_ca_dir}/ca.conf" ]] && ! grep -q "ACCOUNT_URL=" "${_ca_dir}/ca.conf" 2>/dev/null; then
+    rm -f "${_ca_dir}/ca.conf" "${_ca_dir}/account.json" 2>/dev/null || true
   fi
 fi
 /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
