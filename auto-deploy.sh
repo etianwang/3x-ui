@@ -162,10 +162,50 @@ next_free_port() {
   echo "$desired"
 }
 
-# 将两位 ISO 国家码（如 US/JP/HK）转换为对应国旗 Emoji（纯 Bash + POSIX printf）
+# 标准化国家代码（支持全球所有 2 位 ISO 3166-1 alpha-2 代码，并兼容 UK->GB 及常见 3 位码）
+normalize_country_code() {
+  local raw
+  raw="$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+  case "${raw}" in
+    UK|GBR) raw="GB" ;;
+    USA) raw="US" ;;
+    JPN) raw="JP" ;;
+    HKG) raw="HK" ;;
+    TWN) raw="TW" ;;
+    SGP) raw="SG" ;;
+    KOR) raw="KR" ;;
+    DEU) raw="DE" ;;
+    FRA) raw="FR" ;;
+    NLD) raw="NL" ;;
+    BRA) raw="BR" ;;
+    CIV) raw="CI" ;;
+    BRN) raw="BN" ;;
+    ALB) raw="AL" ;;
+    ARE) raw="AE" ;;
+    TUR) raw="TR" ;;
+    VNM) raw="VN" ;;
+    THA) raw="TH" ;;
+    IDN) raw="ID" ;;
+    MYS) raw="MY" ;;
+    PHL) raw="PH" ;;
+    IND) raw="IN" ;;
+    RUS) raw="RU" ;;
+    UKR) raw="UA" ;;
+    AUS) raw="AU" ;;
+    CAN) raw="CA" ;;
+    NGA) raw="NG" ;;
+    ZAF) raw="ZA" ;;
+    KEN) raw="KE" ;;
+  esac
+  if [[ "${raw}" =~ ^[A-Z]{2}$ && "${raw}" != "XX" && "${raw}" != "T1" && "${raw}" != "ZZ" ]]; then
+    printf '%s' "${raw}"
+  fi
+}
+
+# 将全球任意两位 ISO 国家/地区代码（如 US/JP/HK/CI/BN/AL）转换为对应国旗 Emoji
 country_to_flag() {
   local cc
-  cc="$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+  cc="$(normalize_country_code "${1:-}")"
   [[ "${#cc}" -eq 2 ]] || return 0
   local c1="${cc:0:1}" c2="${cc:1:1}"
   local n1 n2 o1 o2
@@ -176,26 +216,44 @@ country_to_flag() {
   printf "\\360\\237\\207\\${o1}\\360\\237\\207\\${o2}"
 }
 
-# 基于已确认的真实入站 IP 自动查询 GeoIP 两位国家代码（避免受本机出站代理影响）
+# 基于已确认的真实入站 IP 自动查询 GeoIP 两位国家代码（5 源接力，覆盖全球所有国家/地区）
 detect_geoip_country() {
-  local ip="${1:-}" cc="" body=""
-  [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  local ip="${1:-}" cand="" body=""
+  [[ -n "${ip}" && ! "${ip}" =~ [[:space:]/] ]] || return 0
 
+  # 1. api.country.is
   body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://api.country.is/${ip}" 2>/dev/null || true)"
-  if [[ -n "${body}" ]]; then
-    cc="$(printf '%s' "${body}" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
-  fi
-  if [[ -z "${cc}" ]]; then
-    cc="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipinfo.io/${ip}/country" 2>/dev/null | tr -d ' \r\n' || true)"
-  fi
-  if [[ -z "${cc}" ]]; then
-    body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipwho.is/${ip}" 2>/dev/null || true)"
-    cc="$(printf '%s' "${body}" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
+  cand="$(printf '%s' "${body}" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
+  cand="$(normalize_country_code "${cand}")"
+  if [[ -n "${cand}" ]]; then printf '%s' "${cand}"; return 0; fi
+
+  # 2. ip-api.com (纯文本 countryCode，非洲/中亚/小众国家覆盖率极佳)
+  body="$(curl -fsSL --connect-timeout 4 --max-time 5 "http://ip-api.com/line/${ip}?fields=countryCode" 2>/dev/null | tr -d ' \r\n' || true)"
+  if [[ "${body}" =~ ^[A-Za-z]{2}$ ]]; then
+    cand="$(normalize_country_code "${body}")"
+    if [[ -n "${cand}" ]]; then printf '%s' "${cand}"; return 0; fi
   fi
 
-  cc="$(printf '%s' "${cc}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
-  if [[ "${cc}" =~ ^[A-Z]{2}$ && "${cc}" != "XX" && "${cc}" != "T1" && "${cc}" != "ZZ" ]]; then
-    printf '%s' "${cc}"
+  # 3. ipwho.is (校验 success=true 避免错误页干扰)
+  body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipwho.is/${ip}" 2>/dev/null || true)"
+  if printf '%s' "${body}" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
+    cand="$(printf '%s' "${body}" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
+    cand="$(normalize_country_code "${cand}")"
+    if [[ -n "${cand}" ]]; then printf '%s' "${cand}"; return 0; fi
+  fi
+
+  # 4. ipapi.co
+  body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipapi.co/${ip}/country/" 2>/dev/null | tr -d ' \r\n' || true)"
+  if [[ "${body}" =~ ^[A-Za-z]{2}$ ]]; then
+    cand="$(normalize_country_code "${body}")"
+    if [[ -n "${cand}" ]]; then printf '%s' "${cand}"; return 0; fi
+  fi
+
+  # 5. ipinfo.io
+  body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipinfo.io/${ip}/country" 2>/dev/null | tr -d ' \r\n' || true)"
+  if [[ "${body}" =~ ^[A-Za-z]{2}$ ]]; then
+    cand="$(normalize_country_code "${body}")"
+    if [[ -n "${cand}" ]]; then printf '%s' "${cand}"; return 0; fi
   fi
 }
 
@@ -531,9 +589,9 @@ if ask_yn "4) 是否需要对接固定 IP 落地出站 (SOCKS5 / HTTP)?" "n"; th
   fi
 fi
 
-# 问题 5: 自定义节点国家（留空则默认按真实入站 IP 自动通过 GeoIP 获取）
-_preset_cc="$(printf '%s' "${COUNTRY_CODE:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
-if [[ "${_preset_cc}" =~ ^[A-Z]{2}$ ]]; then
+# 问题 5: 自定义节点国家（支持全球所有 2 位 ISO 国家/地区代码；留空则默认按真实入站 IP 自动通过 GeoIP 获取）
+_preset_cc="$(normalize_country_code "${COUNTRY_CODE:-}")"
+if [[ -n "${_preset_cc}" ]]; then
   _geo_cc="${_preset_cc}"
 else
   log "正在通过 GeoIP 自动识别服务器 (${SERVER_IP}) 所在国家..."
@@ -541,25 +599,24 @@ else
 fi
 _geo_flag="$(country_to_flag "${_geo_cc}" || true)"
 if [[ -n "${_geo_cc}" && -n "${_geo_flag}" ]]; then
-  ask "5) 自定义节点国家代码 (如 US/JP/HK/TW/BR；直接回车使用 GeoIP 自动识别: ${_geo_flag} ${_geo_cc})" "${_geo_cc}" _cc_input
+  ask "5) 自定义节点国家代码 (全球2位ISO码如 US/JP/CI/BN/AL；直接回车使用 GeoIP 自动识别: ${_geo_flag} ${_geo_cc})" "${_geo_cc}" _cc_input
 else
-  ask "5) 自定义节点国家代码 (如 US/JP/HK/TW/BR；GeoIP 暂未识别，留空使用 🌐)" "" _cc_input
+  ask "5) 自定义节点国家代码 (全球2位ISO码如 US/JP/CI/BN/AL；GeoIP 暂未识别，留空使用 🌐)" "" _cc_input
 fi
-_cc_norm="$(printf '%s' "${_cc_input:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
-if [[ "${_cc_norm}" == "AUTO" ]]; then
+_cc_raw="$(printf '%s' "${_cc_input:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+if [[ "${_cc_raw}" == "AUTO" || ( -n "${_geo_cc}" && -z "${_cc_input// /}" ) ]]; then
   _cc_norm="${_geo_cc}"
+else
+  _cc_norm="$(normalize_country_code "${_cc_input:-}")"
 fi
-if [[ "${_cc_norm}" =~ ^[A-Z]{2}$ ]]; then
+if [[ -n "${_cc_norm}" ]]; then
   COUNTRY_CODE="${_cc_norm}"
-  COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
-elif [[ -n "${_geo_cc}" && -z "${_cc_input// /}" ]]; then
-  COUNTRY_CODE="${_geo_cc}"
   COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
 else
   COUNTRY_CODE=""
   COUNTRY_FLAG="🌐"
 fi
-unset _preset_cc _geo_cc _geo_flag _cc_input _cc_norm
+unset _preset_cc _geo_cc _geo_flag _cc_input _cc_raw _cc_norm
 
 # 自动生成全部随机凭据
 PANEL_USER="admin"
@@ -596,11 +653,11 @@ fi
 # 修复模式或旧 state 补齐节点国家与国旗（避免顶层使用 local）
 if [[ -z "${COUNTRY_FLAG:-}" ]]; then
   if [[ -n "${COUNTRY_CODE:-}" ]]; then
-    COUNTRY_CODE="$(printf '%s' "${COUNTRY_CODE}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+    COUNTRY_CODE="$(normalize_country_code "${COUNTRY_CODE}")"
     COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
   elif [[ -n "${SERVER_IP:-}" ]]; then
     _repair_cc="$(detect_geoip_country "${SERVER_IP}" || true)"
-    if [[ "${_repair_cc}" =~ ^[A-Z]{2}$ ]]; then
+    if [[ -n "${_repair_cc}" ]]; then
       COUNTRY_CODE="${_repair_cc}"
       COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
     fi
