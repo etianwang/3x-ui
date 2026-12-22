@@ -68,7 +68,7 @@ svc_restart() {
 # 跨发行版基础依赖兜底安装（保障 Minimal 系统下 curl / ss / jq / openssl / cronie 可用）
 ensure_base_deps() {
   local need_install=0 cmd
-  for cmd in curl jq openssl socat ss tar crontab; do
+  for cmd in curl jq openssl socat ss tar crontab uuidgen; do
     command -v "$cmd" >/dev/null 2>&1 || need_install=1
   done
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || need_install=1
@@ -93,7 +93,8 @@ ensure_base_deps() {
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed curl jq openssl util-linux ca-certificates socat iproute2 procps cronie tar gzip >/dev/null
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache bash curl jq openssl uuidgen ca-certificates socat iproute2 procps dcron tar gzip tzdata flock >/dev/null
+    apk add --no-cache bash curl jq openssl ca-certificates socat iproute2 procps dcron tar gzip tzdata flock >/dev/null
+    apk add --no-cache util-linux-misc >/dev/null 2>&1 || true
   fi
 }
 
@@ -765,8 +766,31 @@ if [[ "${REPAIR_MODE}" -eq 0 || -z "${PRIVATE_KEY:-}" || -z "${PUBLIC_KEY:-}" ]]
   PRIVATE_KEY="$(echo "${KEY_OUT}" | awk -F': ' '/Private[Kk]ey|Private key/{print $2}' | tr -d ' \r\n')"
   PUBLIC_KEY="$(echo "${KEY_OUT}"  | awk -F': ' '/Public key|Password/{print $2}' | tr -d ' \r\n')"
 fi
+# 多级兜底生成标准小写 UUID v4（依次尝试 uuidgen / 内核 proc / xray uuid / python3 / openssl）
+gen_uuid() {
+  local out=""
+  if command -v uuidgen >/dev/null 2>&1; then
+    out="$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  fi
+  if [[ -z "$out" && -r /proc/sys/kernel/random/uuid ]]; then
+    out="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  fi
+  if [[ -z "$out" && -n "${XRAY_BIN:-}" && -x "${XRAY_BIN}" ]]; then
+    out="$("${XRAY_BIN}" uuid 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  fi
+  if [[ -z "$out" ]] && command -v python3 >/dev/null 2>&1; then
+    out="$(python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" ]]; then
+    local h
+    h="$(openssl rand -hex 16 2>/dev/null || date +%s%N | sha256sum | head -c 32)"
+    out="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"
+  fi
+  echo "$out"
+}
+
 if [[ "${REPAIR_MODE}" -eq 0 || -z "${SHORT_ID:-}" ]]; then SHORT_ID="$(openssl rand -hex 8)"; fi
-if [[ "${REPAIR_MODE}" -eq 0 || -z "${CLIENT_UUID:-}" ]]; then CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"; fi
+if [[ "${REPAIR_MODE}" -eq 0 || -z "${CLIENT_UUID:-}" ]]; then CLIENT_UUID="$(gen_uuid)"; fi
 if [[ "${REPAIR_MODE}" -eq 0 || -z "${SUB_ID:-}" ]]; then SUB_ID="$(openssl rand -hex 8)"; fi
 
 # ========================= 5. 3X-UI API 原生创建四协议入站 =========================
@@ -1210,7 +1234,7 @@ echo "----------------------------------------------------------"
 
 VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK_VLESS}"
 VMESS_B64="$(jq -nc --arg ps "${REMARK_VMESS}" --arg add "${SHARE_HOST}" --arg port "${VMESS_PORT}" --arg id "${CLIENT_UUID}" --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" \
-  '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$host,path:$path,tls:"tls",sni:$host,allowInsecure:true}' | base64 -w 0)"
+  '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$host,path:$path,tls:"tls",sni:$host,allowInsecure:true}' | (base64 -w 0 2>/dev/null || base64 | tr -d '\r\n'))"
 VMESS_LINK="vmess://${VMESS_B64}"
 TROJAN_LINK="trojan://${TUIC_PASS}@${SHARE_HOST}:${TROJAN_PORT}?type=tcp&security=tls&sni=${SHARE_HOST}&fp=chrome&allowInsecure=${INSECURE_FLAG}#${REMARK_TROJAN}"
 HY2_LINK="hysteria2://${HY2_PASS}@${SHARE_HOST}:${HY2_PORT}?sni=${SHARE_HOST}&insecure=${INSECURE_FLAG}#${REMARK_HY2}"
