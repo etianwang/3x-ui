@@ -162,6 +162,53 @@ next_free_port() {
   echo "$desired"
 }
 
+# 将两位 ISO 国家码（如 US/JP/HK）转换为对应国旗 Emoji（纯 Bash + POSIX printf）
+country_to_flag() {
+  local cc
+  cc="$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+  [[ "${#cc}" -eq 2 ]] || return 0
+  local c1="${cc:0:1}" c2="${cc:1:1}"
+  local n1 n2 o1 o2
+  n1="$(printf '%d' "'${c1}")"
+  n2="$(printf '%d' "'${c2}")"
+  o1="$(printf '%03o' "$((n1 + 101))")"
+  o2="$(printf '%03o' "$((n2 + 101))")"
+  printf "\\360\\237\\207\\${o1}\\360\\237\\207\\${o2}"
+}
+
+# 基于已确认的真实入站 IP 自动查询 GeoIP 两位国家代码（避免受本机出站代理影响）
+detect_geoip_country() {
+  local ip="${1:-}" cc="" body=""
+  [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+
+  body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://api.country.is/${ip}" 2>/dev/null || true)"
+  if [[ -n "${body}" ]]; then
+    cc="$(printf '%s' "${body}" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [[ -z "${cc}" ]]; then
+    cc="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipinfo.io/${ip}/country" 2>/dev/null | tr -d ' \r\n' || true)"
+  fi
+  if [[ -z "${cc}" ]]; then
+    body="$(curl -fsSL --connect-timeout 4 --max-time 5 "https://ipwho.is/${ip}" 2>/dev/null || true)"
+    cc="$(printf '%s' "${body}" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n 1 || true)"
+  fi
+
+  cc="$(printf '%s' "${cc}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+  if [[ "${cc}" =~ ^[A-Z]{2}$ && "${cc}" != "XX" && "${cc}" != "T1" && "${cc}" != "ZZ" ]]; then
+    printf '%s' "${cc}"
+  fi
+}
+
+# 对直链 URL fragment 做百分比编码，避免备注中的空格或国旗 Emoji 在复制时被截断
+uri_encode() {
+  local s="${1:-}"
+  if command -v jq >/dev/null 2>&1; then
+    jq -rn --arg v "$s" '$v|@uri'
+  else
+    printf '%s' "${s// /%20}"
+  fi
+}
+
 # 在正式分配端口和拉取 IP 前先确保基础工具存在
 ensure_base_deps || true
 
@@ -172,7 +219,7 @@ save_state() {
   umask 077
   {
     for _k in NAT_BASE_PORT IS_NAT PANEL_PORT SUB_PORT VLESS_PORT VMESS_PORT TROJAN_PORT HY2_PORT TUIC_PORT \
-              SERVER_IP DOMAIN SHARE_HOST CF_TOKEN HAS_LUODI SOCKS_ADDR SOCKS_PORT SOCKS_USER SOCKS_PASS \
+              SERVER_IP DOMAIN SHARE_HOST CF_TOKEN COUNTRY_CODE COUNTRY_FLAG HAS_LUODI SOCKS_ADDR SOCKS_PORT SOCKS_USER SOCKS_PASS \
               HTTP_ADDR HTTP_PORT HTTP_USER HTTP_PASS FALLBACK_TAG \
               PANEL_USER PANEL_PASS PANEL_PATH SUB_PATH VMESS_WS_PATH \
               HY2_PASS TUIC_PASS REALITY_DEST REALITY_SNI CLIENT_EMAIL \
@@ -354,7 +401,7 @@ if [[ "${HAS_EXISTING}" -eq 1 ]]; then
 fi
 
 if [[ "${REPAIR_MODE}" -eq 0 ]]; then
-echo "纯 3X-UI 原生托管（无需 sing-box），最多只问 4 个问题！"
+echo "纯 3X-UI 原生托管（无需 sing-box），最多只问 5 个问题！"
 echo ""
 
 # 问题 1: 是否为 NAT 主机
@@ -484,6 +531,36 @@ if ask_yn "4) 是否需要对接固定 IP 落地出站 (SOCKS5 / HTTP)?" "n"; th
   fi
 fi
 
+# 问题 5: 自定义节点国家（留空则默认按真实入站 IP 自动通过 GeoIP 获取）
+_preset_cc="$(printf '%s' "${COUNTRY_CODE:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+if [[ "${_preset_cc}" =~ ^[A-Z]{2}$ ]]; then
+  _geo_cc="${_preset_cc}"
+else
+  log "正在通过 GeoIP 自动识别服务器 (${SERVER_IP}) 所在国家..."
+  _geo_cc="$(detect_geoip_country "${SERVER_IP}" || true)"
+fi
+_geo_flag="$(country_to_flag "${_geo_cc}" || true)"
+if [[ -n "${_geo_cc}" && -n "${_geo_flag}" ]]; then
+  ask "5) 自定义节点国家代码 (如 US/JP/HK/TW/BR；直接回车使用 GeoIP 自动识别: ${_geo_flag} ${_geo_cc})" "${_geo_cc}" _cc_input
+else
+  ask "5) 自定义节点国家代码 (如 US/JP/HK/TW/BR；GeoIP 暂未识别，留空使用 🌐)" "" _cc_input
+fi
+_cc_norm="$(printf '%s' "${_cc_input:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+if [[ "${_cc_norm}" == "AUTO" ]]; then
+  _cc_norm="${_geo_cc}"
+fi
+if [[ "${_cc_norm}" =~ ^[A-Z]{2}$ ]]; then
+  COUNTRY_CODE="${_cc_norm}"
+  COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
+elif [[ -n "${_geo_cc}" && -z "${_cc_input// /}" ]]; then
+  COUNTRY_CODE="${_geo_cc}"
+  COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
+else
+  COUNTRY_CODE=""
+  COUNTRY_FLAG="🌐"
+fi
+unset _preset_cc _geo_cc _geo_flag _cc_input _cc_norm
+
 # 自动生成全部随机凭据
 PANEL_USER="admin"
 PANEL_PASS="$(openssl rand -base64 12 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 14 || date +%s | sha256sum | head -c 14)"
@@ -496,9 +573,13 @@ REALITY_DEST="www.apple.com:443"
 REALITY_SNI="www.apple.com"
 CLIENT_EMAIL="admin"
 
+_node_type_label="非AI直出 (-NSFC)"
+[[ "${HAS_LUODI}" -eq 1 ]] && _node_type_label="AI链式落地"
+
 echo ""
 echo "------------------- 自动端口分配预览 -------------------"
 echo "  当前入站 IP           : ${SERVER_IP}"
+echo "  节点国家 / 类型       : ${COUNTRY_FLAG} ${COUNTRY_CODE:-AUTO} | ${_node_type_label}"
 echo "  3X-UI 后台面板 (TCP)  : ${PANEL_PORT}"
 echo "  订阅服务端口 (TCP)    : ${SUB_PORT}"
 echo "  VLESS-Reality (TCP)   : ${VLESS_PORT}"
@@ -508,7 +589,24 @@ echo "  Hysteria2 (UDP)       : ${HY2_PORT}"
 echo "  TUIC v5 (UDP)         : ${TUIC_PORT}"
 echo "  域名 / 证书模式       : ${DOMAIN:-自动公网IP证书}"
 echo "--------------------------------------------------------"
+unset _node_type_label
 ask_yn "确认开始全自动部署?" "y" || exit 0
+fi
+
+# 修复模式或旧 state 补齐节点国家与国旗（避免顶层使用 local）
+if [[ -z "${COUNTRY_FLAG:-}" ]]; then
+  if [[ -n "${COUNTRY_CODE:-}" ]]; then
+    COUNTRY_CODE="$(printf '%s' "${COUNTRY_CODE}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')"
+    COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
+  elif [[ -n "${SERVER_IP:-}" ]]; then
+    _repair_cc="$(detect_geoip_country "${SERVER_IP}" || true)"
+    if [[ "${_repair_cc}" =~ ^[A-Z]{2}$ ]]; then
+      COUNTRY_CODE="${_repair_cc}"
+      COUNTRY_FLAG="$(country_to_flag "${COUNTRY_CODE}" || true)"
+    fi
+    unset _repair_cc
+  fi
+  COUNTRY_FLAG="${COUNTRY_FLAG:-🌐}"
 fi
 
 # ========================= 1. 基础环境与优化 =========================
@@ -919,15 +1017,24 @@ if [[ -z "${TROJAN_PORT:-}" ]]; then
     TROJAN_PORT=2083
   fi
 fi
+FLAG_PREFIX=""
+if [[ -n "${COUNTRY_FLAG:-}" ]]; then
+  FLAG_PREFIX="${COUNTRY_FLAG} "
+fi
 NODE_PREFIX=""
 if [[ -n "${DOMAIN:-}" ]]; then
   NODE_PREFIX="${DOMAIN%%.*}-"
 fi
-REMARK_VLESS="${NODE_PREFIX}vless+reality+tls"
-REMARK_VMESS="${NODE_PREFIX}vmess+ws+tls"
-REMARK_TROJAN="${NODE_PREFIX}trojan+tls"
-REMARK_HY2="${NODE_PREFIX}hysteria2"
-REMARK_TUIC="${NODE_PREFIX}tuic-v5"
+# 带链式落地 IP 为 AI 节点；无落地 IP 为非 AI 节点，按客户端规则统一追加 -NSFC 后缀
+AI_SUFFIX="-NSFC"
+if [[ "${HAS_LUODI:-0}" -eq 1 ]]; then
+  AI_SUFFIX=""
+fi
+REMARK_VLESS="${FLAG_PREFIX}${NODE_PREFIX}vless+reality+tls${AI_SUFFIX}"
+REMARK_VMESS="${FLAG_PREFIX}${NODE_PREFIX}vmess+ws+tls${AI_SUFFIX}"
+REMARK_TROJAN="${FLAG_PREFIX}${NODE_PREFIX}trojan+tls${AI_SUFFIX}"
+REMARK_HY2="${FLAG_PREFIX}${NODE_PREFIX}hysteria2${AI_SUFFIX}"
+REMARK_TUIC="${FLAG_PREFIX}${NODE_PREFIX}tuic-v5${AI_SUFFIX}"
 
 if [[ "${REPAIR_MODE}" -eq 0 ]]; then
   cleanup_existing_inbound "vless"    "${VLESS_PORT}"
@@ -1279,13 +1386,13 @@ check_port "udp" "${HY2_PORT}"    "${REMARK_HY2}"
 check_port "udp" "${TUIC_PORT}"   "${REMARK_TUIC}"
 echo "----------------------------------------------------------"
 
-VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK_VLESS}"
+VLESS_LINK="vless://${CLIENT_UUID}@${SHARE_HOST}:${VLESS_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_SNI}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#$(uri_encode "${REMARK_VLESS}")"
 VMESS_B64="$(jq -nc --arg ps "${REMARK_VMESS}" --arg add "${SHARE_HOST}" --arg port "${VMESS_PORT}" --arg id "${CLIENT_UUID}" --arg path "${VMESS_WS_PATH}" --arg host "${SHARE_HOST}" \
   '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$host,path:$path,tls:"tls",sni:$host,allowInsecure:true}' | (base64 -w 0 2>/dev/null || base64 | tr -d '\r\n'))"
 VMESS_LINK="vmess://${VMESS_B64}"
-TROJAN_LINK="trojan://${TUIC_PASS}@${SHARE_HOST}:${TROJAN_PORT}?type=tcp&security=tls&sni=${SHARE_HOST}&fp=chrome&allowInsecure=${INSECURE_FLAG}#${REMARK_TROJAN}"
-HY2_LINK="hysteria2://${HY2_PASS}@${SHARE_HOST}:${HY2_PORT}?sni=${SHARE_HOST}&insecure=${INSECURE_FLAG}#${REMARK_HY2}"
-TUIC_LINK="tuic://${CLIENT_UUID}:${TUIC_PASS}@${SHARE_HOST}:${TUIC_PORT}?congestion_control=bbr&alpn=h3&sni=${SHARE_HOST}&allow_insecure=${INSECURE_FLAG}#${REMARK_TUIC}"
+TROJAN_LINK="trojan://${TUIC_PASS}@${SHARE_HOST}:${TROJAN_PORT}?type=tcp&security=tls&sni=${SHARE_HOST}&fp=chrome&allowInsecure=${INSECURE_FLAG}#$(uri_encode "${REMARK_TROJAN}")"
+HY2_LINK="hysteria2://${HY2_PASS}@${SHARE_HOST}:${HY2_PORT}?sni=${SHARE_HOST}&insecure=${INSECURE_FLAG}#$(uri_encode "${REMARK_HY2}")"
+TUIC_LINK="tuic://${CLIENT_UUID}:${TUIC_PASS}@${SHARE_HOST}:${TUIC_PORT}?congestion_control=bbr&alpn=h3&sni=${SHARE_HOST}&allow_insecure=${INSECURE_FLAG}#$(uri_encode "${REMARK_TUIC}")"
 
 cat > /root/nodes-info.txt <<EOF
 ==================================================================
