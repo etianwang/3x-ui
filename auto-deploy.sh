@@ -383,8 +383,55 @@ else
   _p="$(next_free_port udp 8443 "$_used_udp")"; [[ "$_p" != "8443" ]] && warn "UDP 8443 已被占用，TUIC 端口自动切换为 ${_p}"; TUIC_PORT="$_p"; _used_udp="${_used_udp} $_p"
 fi
 
-# 问题 2: 确认当前机器入站 IP（兼容随机出口 IP / NAT 入口 IP 不同的机器）
-DETECTED_IP="$(curl -s4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 4 https://ifconfig.me/ip 2>/dev/null || curl -s4 --max-time 4 https://ipv4.icanhazip.com 2>/dev/null || true)"
+# 问题 2: 确认当前机器入站 IP（优先物理网卡公网 IP，防 WARP / 代理出口 IP 误写入 Cloudflare DNS）
+_is_public_ipv4() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local o1 o2
+  IFS='.' read -r o1 o2 _ _ <<< "$ip"
+  [[ "$o1" -eq 10 || "$o1" -eq 127 || "$o1" -eq 0 ]] && return 1
+  [[ "$o1" -eq 172 && "$o2" -ge 16 && "$o2" -le 31 ]] && return 1
+  [[ "$o1" -eq 192 && "$o2" -eq 168 ]] && return 1
+  [[ "$o1" -eq 100 && "$o2" -ge 64 && "$o2" -le 127 ]] && return 1
+  [[ "$o1" -eq 169 && "$o2" -eq 254 ]] && return 1
+  return 0
+}
+_is_cf_warp_ip() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local o1 o2
+  IFS='.' read -r o1 o2 _ _ <<< "$ip"
+  [[ "$o1" -eq 104 && "$o2" -ge 16 && "$o2" -le 31 ]] && return 0
+  [[ "$o1" -eq 172 && "$o2" -ge 64 && "$o2" -le 71 ]] && return 0
+  return 1
+}
+
+NIC_PUB_IP=""
+while read -r _iface _cidr; do
+  _cand="${_cidr%%/*}"
+  if _is_public_ipv4 "$_cand"; then
+    NIC_PUB_IP="$_cand"
+    break
+  fi
+done < <(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|wg|warp|tun|tap|docker|br-|veth|tailscale)/ {print $2, $4}' || true)
+
+EGRESS_IP="$(curl -s4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 4 https://ifconfig.me/ip 2>/dev/null || curl -s4 --max-time 4 https://ipv4.icanhazip.com 2>/dev/null || true)"
+SSH_LOCAL_IP="$(echo "${SSH_CONNECTION:-}" | awk '{print $3}' 2>/dev/null || true)"
+_is_public_ipv4 "${SSH_LOCAL_IP}" || SSH_LOCAL_IP=""
+
+DETECTED_IP="${NIC_PUB_IP:-${SSH_LOCAL_IP:-${EGRESS_IP}}}"
+if [[ -n "${EGRESS_IP}" ]] && _is_cf_warp_ip "${EGRESS_IP}"; then
+  warn "检测到外网出口 IP (${EGRESS_IP}) 为 Cloudflare WARP/CDN 地址！"
+  if [[ -n "${NIC_PUB_IP:-${SSH_LOCAL_IP:-}}" ]]; then
+    warn "已自动忽略 WARP 出口 IP，改用本机真实公网网卡 IP: ${DETECTED_IP}"
+  else
+    warn "如本机处于内网 NAT 后，请务必手动输入你 SSH 连接该 VPS 的真实公网 IP，切勿使用 ${EGRESS_IP}！"
+    DETECTED_IP=""
+  fi
+elif [[ -n "${NIC_PUB_IP}" && -n "${EGRESS_IP}" && "${NIC_PUB_IP}" != "${EGRESS_IP}" ]]; then
+  warn "检测到网卡公网 IP (${NIC_PUB_IP}) 与出口 IP (${EGRESS_IP}) 不同，默认采用网卡 IP 作为入站地址。"
+fi
+
 ask "2) 当前机器入站 IP (若与出口IP不同请手动输入，相同直接回车)" "${DETECTED_IP}" SERVER_IP
 [[ -n "${SERVER_IP}" ]] || err "未获取到入站 IP，请手动输入"
 
