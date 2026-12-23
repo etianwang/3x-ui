@@ -2009,7 +2009,7 @@ action_security_and_tools() {
   echo "  2) 同步系统时间为亚洲/上海时区并启用 NTP 校时 (防证书校验误判)"
   echo "  3) 修改 SSH 端口"
   echo "  4) 安装 Docker & Docker Compose"
-  echo "  5) 安装本脚本为系统快捷命令 (输入 vps 随时呼出本菜单)"
+  echo "  5) 更新 / 重装系统快捷命令 (输入 vps-3x 随时呼出本菜单)"
   echo "  0) 返回"
   read -rp "选择: " sub
   case "$sub" in
@@ -2070,26 +2070,55 @@ EOF
       fi
       ;;
     5)
-      local target="/usr/local/bin/vps"
-      if [[ "$IS_MACOS" -eq 1 && -d /opt/homebrew/bin && ! -w /usr/local/bin ]]; then
-        target="/opt/homebrew/bin/vps"
-      fi
-      if [[ -f "$0" && "$0" != *"fd/"* && "$0" != "/dev/fd"* ]]; then
-        cp -f "$0" "$target"
-      else
-        curl -sL "$SELF_URL" -o "$target"
-      fi
-      chmod +x "$target"
-      info "✅ 注册成功！以后在任何终端输入 ${C_BOLD}vps${C_RESET} 即可直接打开本菜单 (${target})。"
+      install_self_shortcut 1
       ;;
     *) return 0 ;;
   esac
+}
+
+install_self_shortcut() {
+  local force_online="${1:-0}"
+  local target="/usr/local/bin/vps-3x"
+  if [[ "${IS_MACOS:-0}" -eq 1 && -d /opt/homebrew/bin && ! -w /usr/local/bin ]]; then
+    target="/opt/homebrew/bin/vps-3x"
+  fi
+  local self_real="" target_real=""
+  self_real="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+  target_real="$(readlink -f "$target" 2>/dev/null || echo "$target")"
+
+  # 已通过 /usr/local/bin/vps-3x 自身启动且非强制更新时，跳过重复写入
+  if [[ "$force_online" -eq 0 && -x "$target" && "$self_real" == "$target_real" ]]; then
+    return 0
+  fi
+
+  local tmp_file
+  tmp_file="$(mktemp 2>/dev/null || echo "/tmp/vps-3x.tmp.$$")"
+  if [[ "$force_online" -eq 0 && -f "$0" && "$0" != *"fd/"* && "$0" != "/dev/fd"* ]]; then
+    cp -f "$0" "$tmp_file" 2>/dev/null || true
+  else
+    curl -fsSL --max-time 15 "${SELF_URL}?t=$(date +%s)" -o "$tmp_file" 2>/dev/null || true
+  fi
+
+  if [[ -s "$tmp_file" ]] && head -n 1 "$tmp_file" 2>/dev/null | grep -q '^#!'; then
+    mkdir -p "$(dirname "$target")" 2>/dev/null || true
+    mv -f "$tmp_file" "$target"
+    chmod +x "$target"
+    if [[ "$force_online" -eq 1 ]]; then
+      info "✅ 快捷命令已安装/更新！以后输入 ${C_BOLD}vps-3x${C_RESET} 即可随时打开本菜单 (${target})。"
+    fi
+  else
+    rm -f "$tmp_file"
+    if [[ "$force_online" -eq 1 ]]; then
+      warn "在线拉取最新版本失败，请稍后重试。"
+    fi
+  fi
 }
 
 # ------------------------- 主菜单循环 -------------------------
 main_menu() {
   require_root
   ensure_pkgs curl ss pgrep openssl >/dev/null 2>&1 || true
+  install_self_shortcut 0 >/dev/null 2>&1 || true
   while true; do
     print_banner
     echo -e " ${C_BOLD}1.${C_RESET} 安装 3x-ui (原版 / auto-deploy 全自动)"

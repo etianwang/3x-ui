@@ -1503,3 +1503,15 @@ ${TUIC_LINK}
 EOF
 
 cat /root/nodes-info.txt
+
+# 顺手安装/更新本地运维工具箱快捷命令: vps-3x
+VPS_MENU_URL="${VPS_MENU_URL:-https://raw.githubusercontent.com/etianwang/3x-ui/main/vps-menu.sh}"
+VPS_MENU_TMP="$(mktemp 2>/dev/null || echo "/tmp/vps-3x.tmp.$$")"
+if curl -fsSL --max-time 15 "${VPS_MENU_URL}?t=$(date +%s)" -o "${VPS_MENU_TMP}" 2>/dev/null \
+  && [[ -s "${VPS_MENU_TMP}" ]] && head -n 1 "${VPS_MENU_TMP}" 2>/dev/null | grep -q '^#!'; then
+  mv -f "${VPS_MENU_TMP}" /usr/local/bin/vps-3x
+  chmod +x /usr/local/bin/vps-3x
+  log "已自动安装/更新本地运维菜单快捷命令: 直接输入 vps-3x 即可随时打开！"
+else
+  rm -f "${VPS_MENU_TMP}"
+fi
