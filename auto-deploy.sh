@@ -699,7 +699,7 @@ if ! sysctl net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then
   sysctl -p >/dev/null 2>&1 || true
 fi
 
-if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   for p in "${PANEL_PORT}/tcp" "${SUB_PORT}/tcp" "${VLESS_PORT}/tcp" "${VMESS_PORT}/tcp" "${TROJAN_PORT}/tcp" "${HY2_PORT}/udp" "${TUIC_PORT}/udp" "80/tcp"; do
     ufw allow "${p}" >/dev/null 2>&1 || true
   done
@@ -708,6 +708,26 @@ elif command -v firewall-cmd >/dev/null 2>&1 && svc_is_active firewalld; then
     firewall-cmd --permanent --add-port="${p}" >/dev/null 2>&1 || true
   done
   firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+
+# 兼容 Rocky / RHEL / Oracle 等镜像：即使 ufw/firewalld 未启用，iptables 也可能默认带 REJECT icmp-host-prohibited
+if command -v iptables >/dev/null 2>&1; then
+  if iptables -S INPUT 2>/dev/null | grep -qE "(-j (REJECT|DROP)|-P INPUT DROP)"; then
+    for tp in "${PANEL_PORT}" "${SUB_PORT}" "${VLESS_PORT}" "${VMESS_PORT}" "${TROJAN_PORT}" 80; do
+      iptables -C INPUT -p tcp --dport "${tp}" -j ACCEPT >/dev/null 2>&1 || \
+        iptables -I INPUT -p tcp --dport "${tp}" -j ACCEPT >/dev/null 2>&1 || true
+    done
+    for up in "${HY2_PORT}" "${TUIC_PORT}"; do
+      iptables -C INPUT -p udp --dport "${up}" -j ACCEPT >/dev/null 2>&1 || \
+        iptables -I INPUT -p udp --dport "${up}" -j ACCEPT >/dev/null 2>&1 || true
+    done
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    elif [[ -d /etc/sysconfig ]] && command -v iptables-save >/dev/null 2>&1; then
+      iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
+    fi
+    log "检测到 iptables 拦截规则，已自动前置放行全部面板与五协议端口"
+  fi
 fi
 
 SHARE_HOST="${DOMAIN:-${SERVER_IP}}"
