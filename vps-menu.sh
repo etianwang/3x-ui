@@ -529,7 +529,7 @@ except Exception:
     xui_state="${C_DIM}未安装${C_RESET}"
   fi
 
-  if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
+  if pgrep -f "xray-linux-|/usr/local/x-ui/bin/xray|bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
     xray_state="${C_GREEN}运行中${C_RESET}"
   elif [[ -x "$XUI_BIN" ]]; then
     xray_state="${C_RED}未运行${C_RESET}"
@@ -732,7 +732,7 @@ action_restart_xui() {
         svc_logs x-ui 20
         return 1
       fi
-      if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
+      if pgrep -f "xray-linux-|/usr/local/x-ui/bin/xray|bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
         info "✅ Xray 核心进程运行中"
       else
         warn "暂未检测到 Xray 进程（若刚启动且入站为空属正常；若有启用入站请查看日志）"
@@ -1121,7 +1121,7 @@ fix_sub_diagnostics() {
   else
     err "x-ui 服务未运行！"
   fi
-  if pgrep -f "/usr/local/x-ui/bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
+  if pgrep -f "xray-linux-|/usr/local/x-ui/bin/xray|bin/xray" >/dev/null 2>&1 || pgrep -x "xray" >/dev/null 2>&1; then
     info "xray 核心进程存活"
   else
     err "未检测到 xray 核心进程！所有代理节点将出现 actively refused（连接被拒）。"
